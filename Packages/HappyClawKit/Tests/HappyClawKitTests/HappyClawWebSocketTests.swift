@@ -271,4 +271,168 @@ struct HappyClawWebSocketTests {
 
         #expect(sawDisconnected == true)
     }
+
+    @Test("Resolves new_message runtime JID from message.chat_jid when top-level chatJid lacks #agent:")
+    func resolvesNewMessageRuntimeJid() throws {
+        let json = """
+        {
+          "type": "new_message",
+          "chatJid": "web:w1",
+          "message": {
+            "id": "m-runtime",
+            "chat_jid": "web:w1#agent:s9",
+            "sender": "assistant",
+            "sender_name": "HappyClaw",
+            "content": "不要丢这条消息",
+            "timestamp": "2026-12-06T01:00:00Z",
+            "is_from_me": true,
+            "has_trace": true,
+            "turn_id": "turn-42",
+            "source_kind": "sdk_final"
+          }
+        }
+        """
+        let parsed = try #require(HappyClawWebSocketClient.parseFrame(json))
+        guard case let .newMessage(chatJid, msg) = parsed else {
+            Issue.record("Expected newMessage")
+            return
+        }
+        #expect(chatJid == "web:w1#agent:s9")
+        #expect(msg.id == "m-runtime")
+        #expect(msg.hasTrace == true)
+        #expect(msg.turnId == "turn-42")
+        #expect(msg.sourceKind == "sdk_final")
+    }
+
+    @Test("Parses message_deleted, message_trace, active_run_snapshot, stream_snapshot, and follow_up_update frames")
+    func parsesBuild5RealtimeFrames() throws {
+        let delJSON = #"{"type":"message_deleted","chatJid":"web:w1","messageChatJid":"web:w1#agent:s2","messageId":"m-del-1"}"#
+        if case let .messageDeleted(chatJid, messageId) = HappyClawWebSocketClient.parseFrame(delJSON) {
+            #expect(chatJid == "web:w1#agent:s2")
+            #expect(messageId == "m-del-1")
+        } else {
+            Issue.record("Expected messageDeleted")
+        }
+
+        let traceJSON = #"{"type":"message_trace","chatJid":"web:w1","messageChatJid":"web:w1#agent:s2","messageId":"m-9","turnId":"t-99"}"#
+        if case let .messageTrace(chatJid, messageId, turnId) = HappyClawWebSocketClient.parseFrame(traceJSON) {
+            #expect(chatJid == "web:w1#agent:s2")
+            #expect(messageId == "m-9")
+            #expect(turnId == "t-99")
+        } else {
+            Issue.record("Expected messageTrace")
+        }
+
+        let activeRunsJSON = """
+        {
+          "type": "active_run_snapshot",
+          "runs": [{"chatJid": "web:w1#agent:s2", "runId": "r-7", "startedAt": "2026-12-06T01:00:00Z", "phase": "running"}],
+          "queuedChatJids": ["web:w1#agent:s3"]
+        }
+        """
+        if case let .activeRunSnapshot(runs, queued) = HappyClawWebSocketClient.parseFrame(activeRunsJSON) {
+            #expect(runs.count == 1)
+            #expect(runs[0].chatJid == "web:w1#agent:s2")
+            #expect(runs[0].runId == "r-7")
+            #expect(queued == ["web:w1#agent:s3"])
+        } else {
+            Issue.record("Expected activeRunSnapshot")
+        }
+
+        let snapJSON = """
+        {
+          "type": "stream_snapshot",
+          "chatJid": "web:w1#agent:s2",
+          "runId": "r-7",
+          "snapshot": {
+            "partialText": "正在输出",
+            "thinkingText": "**思考中**\\n先分析日志",
+            "thinkingDurationMs": 2300,
+            "isThinking": true,
+            "awaitingModel": false,
+            "activeTools": [
+              {"toolUseId": "t1", "toolName": "Bash", "toolInputSummary": "git status", "isNested": false}
+            ],
+            "progress": [{"text": "执行步骤 1"}]
+          }
+        }
+        """
+        if case let .streamSnapshot(chatJid, runId, snap) = HappyClawWebSocketClient.parseFrame(snapJSON) {
+            #expect(chatJid == "web:w1#agent:s2")
+            #expect(runId == "r-7")
+            #expect(snap.partialText == "正在输出")
+            #expect(snap.thinkingText.contains("思考中"))
+            #expect(snap.isThinking == true)
+            #expect(snap.activeTools.count == 1)
+            #expect(snap.progress == ["执行步骤 1"])
+        } else {
+            Issue.record("Expected streamSnapshot")
+        }
+
+        let followUpJSON = """
+        {
+          "type": "follow_up_update",
+          "chatJid": "web:w1#agent:s2",
+          "items": [
+            {
+              "id": "fu-1",
+              "chat_jid": "web:w1#agent:s2",
+              "sender_name": "Cosine",
+              "content": "接着帮我检查键盘吸附",
+              "timestamp": "2026-12-06T01:02:00Z",
+              "delivery_status": "queued",
+              "delivery_mode": "queue",
+              "queue_position": 1
+            }
+          ],
+          "transition": {
+            "id": "fu-1",
+            "delivery_status": "queued",
+            "delivery_run_id": "run-1",
+            "delivery_updated_at": "2026-12-06T01:02:00Z"
+          }
+        }
+        """
+        if case let .followUpUpdate(chatJid, items, transition) = HappyClawWebSocketClient.parseFrame(followUpJSON) {
+            #expect(chatJid == "web:w1#agent:s2")
+            #expect(items.count == 1)
+            #expect(items[0].id == "fu-1")
+            #expect(items[0].deliveryStatus == "queued")
+            #expect(transition?.deliveryStatus == "queued")
+        } else {
+            Issue.record("Expected followUpUpdate")
+        }
+    }
+
+    @Test("forceReconnect cycles immediately without waiting for backoff sleep")
+    func forceReconnectSkipsBackoff() async {
+        let script = MockWebSocketScript(attempts: [
+            .init(openError: nil, messages: [], receiveError: nil),
+            .init(openError: nil, messages: [], receiveError: nil),
+        ])
+        let client = HappyClawWebSocketClient(
+            baseURL: URL(string: "https://claw.example.com")!,
+            sessionToken: "tok.sig",
+            transportFactory: { req in ScriptedTransport(request: req, script: script) },
+            sleepHandler: { seconds in await script.recordBackoff(seconds) }
+        )
+
+        let stream = await client.events()
+        var connectedCount = 0
+        for await event in stream {
+            if case .connected = event {
+                connectedCount += 1
+                if connectedCount == 1 {
+                    await client.forceReconnect()
+                } else if connectedCount == 2 {
+                    await client.disconnect()
+                    break
+                }
+            }
+        }
+
+        let backoffs = await script.recordedBackoffs
+        #expect(connectedCount == 2)
+        #expect(backoffs.isEmpty)
+    }
 }

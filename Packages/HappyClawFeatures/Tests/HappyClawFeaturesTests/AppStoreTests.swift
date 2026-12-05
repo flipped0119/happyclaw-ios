@@ -499,4 +499,174 @@ struct AppStoreTests {
         await store.selectEffort("max")
         #expect(store.activeModelSelection?.effectiveEffort == "max")
     }
+
+    @Test("run_finished before new_message never drops or blanks reply, and intermediate progress preserves streaming")
+    func runFinishedAndIntermediateProgressNeverDropMessages() throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(keychain: InMemoryCredentialStore(), userDefaults: defaults, autoRestore: false)
+        let key = SessionAddress.runtimeJid(workspaceJid: "web:ios", sessionId: "s-nodrop")
+
+        store.handleSocketEvent(.runStarted(chatJid: key, runId: "run-99"))
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "thinking_start")))
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "thinking_delta", text: "**检查中**\n先读代码")))
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "thinking_end", thinkingDurationMs: 320)))
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "text_delta", text: "这是最终完整回复")))
+
+        // Intermediate proactive progress message must NOT reset active streaming reducer
+        store.handleSocketEvent(
+            .newMessage(
+                chatJid: key,
+                message: ChatMessage(
+                    id: "prog-1",
+                    chatJid: key,
+                    sender: "assistant",
+                    senderName: "HappyClaw",
+                    content: "阶段进展：已完成检查",
+                    timestamp: "2026-12-06T01:00:01Z",
+                    isFromMe: true,
+                    sourceKind: "proactive_progress"
+                )
+            )
+        )
+        #expect(store.reducerBySessionKey[key]?.isStreaming == true)
+        #expect(store.reducerBySessionKey[key]?.partialText == "这是最终完整回复")
+
+        // Now run_finished arrives BEFORE persisted new_message — reply must be promoted immediately (no blank flash!)
+        store.handleSocketEvent(.runFinished(chatJid: key, runId: "run-99"))
+        let afterFinished = store.messagesBySessionKey[key] ?? []
+        #expect(afterFinished.count == 2)
+        #expect(afterFinished.last?.content == "这是最终完整回复")
+        #expect(afterFinished.last?.steps?.count == 1)
+
+        // When persisted new_message arrives moments later, it replaces the synthetic reply without duplicating
+        store.handleSocketEvent(
+            .newMessage(
+                chatJid: key,
+                message: ChatMessage(
+                    id: "db-final-99",
+                    chatJid: key,
+                    sender: "assistant",
+                    senderName: "HappyClaw",
+                    content: "这是最终完整回复",
+                    timestamp: "2026-12-06T01:00:05Z",
+                    isFromMe: true,
+                    turnId: "turn-99",
+                    hasTrace: true,
+                    sourceKind: "sdk_final"
+                )
+            )
+        )
+        let afterPersisted = store.messagesBySessionKey[key] ?? []
+        #expect(afterPersisted.count == 2)
+        #expect(afterPersisted.last?.id == "db-final-99")
+        #expect(afterPersisted.last?.hasTrace == true)
+        #expect(afterPersisted.last?.steps?.count == 1)
+
+        // message_trace & message_deleted events update messages in place
+        store.handleSocketEvent(.messageTrace(chatJid: key, messageId: "prog-1", turnId: "turn-prog"))
+        #expect(store.messagesBySessionKey[key]?.first?.hasTrace == true)
+        #expect(store.messagesBySessionKey[key]?.first?.turnId == "turn-prog")
+
+        store.handleSocketEvent(.messageDeleted(chatJid: key, messageId: "prog-1"))
+        #expect(store.messagesBySessionKey[key]?.map(\.id) == ["db-final-99"])
+    }
+
+    @Test("Reconnect/foreground refresh union-merges messages without dropping paginated history or newer WS messages")
+    func unionMergePreservesOlderHistoryAndNewerWSMessages() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer {
+            AppStoreMockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            urlSession: makeMockSession(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+
+        AppStoreMockURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            let query = req.url?.query ?? ""
+            if path == "/api/auth/login" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"success":true,"session_token":"tok.sig","user":{"id":"u1","username":"alice","role":"admin","status":"active"}}"#
+                )
+            }
+            if path == "/api/groups" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"groups":{"web:main":{"name":"Home","folder":"main","is_my_home":true}}}"#
+                )
+            }
+            if path == "/api/groups/web:main/agents" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"agents":[{"id":"s1","name":"主对话","status":"idle"}]}"#
+                )
+            }
+            if path == "/api/groups/web:main/messages" {
+                if query.contains("before=") {
+                    return makeJSONResponse(
+                        url: req.url!,
+                        body: """
+                        {
+                          "messages": [
+                            { "id": "m1", "chat_jid": "web:main#agent:s1", "sender": "u", "sender_name": "Alice", "content": "历史第一条", "timestamp": "2026-12-06T00:01:00Z", "is_from_me": false }
+                          ],
+                          "hasMore": false
+                        }
+                        """
+                    )
+                }
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: """
+                    {
+                      "messages": [
+                        { "id": "m3", "chat_jid": "web:main#agent:s1", "sender": "a", "sender_name": "HappyClaw", "content": "第三条", "timestamp": "2026-12-06T00:03:00Z", "is_from_me": true },
+                        { "id": "m2", "chat_jid": "web:main#agent:s1", "sender": "u", "sender_name": "Alice", "content": "第二条", "timestamp": "2026-12-06T00:02:00Z", "is_from_me": false }
+                      ],
+                      "hasMore": true
+                    }
+                    """
+                )
+            }
+            if path == "/api/groups/web:main/follow-ups" {
+                return makeJSONResponse(url: req.url!, body: #"{"items":[]}"#)
+            }
+            return makeJSONResponse(url: req.url!, body: "{}")
+        }
+
+        await store.signIn(serverURL: "https://claw.example.com", username: "alice", password: "Password123!")
+        await store.loadOlderMessages()
+        #expect(store.activeMessages.map(\.id) == ["m1", "m2", "m3"])
+
+        // Simulate a newer WS message arriving right before foreground resync returns stale HTTP tail [m2, m3]
+        let key = try #require(store.activeSessionKey)
+        store.handleSocketEvent(
+            .newMessage(
+                chatJid: key,
+                message: ChatMessage(
+                    id: "m4-ws",
+                    chatJid: key,
+                    sender: "a",
+                    senderName: "HappyClaw",
+                    content: "刚收到的 WS 新消息",
+                    timestamp: "2026-12-06T00:04:00Z",
+                    isFromMe: true
+                )
+            )
+        )
+        #expect(store.activeMessages.map(\.id) == ["m1", "m2", "m3", "m4-ws"])
+
+        // Foreground resume refresh fetches [m2, m3] — union merge MUST keep both m1 (older page) and m4-ws (newer WS)!
+        await store.handleAppDidBecomeActive()
+        #expect(store.activeMessages.map(\.id) == ["m1", "m2", "m3", "m4-ws"])
+    }
 }

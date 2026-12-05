@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 import HappyClawCore
 import HappyClawDesignSystem
 import HappyClawDesignTokens
@@ -11,6 +14,12 @@ struct ChatFeatureView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
     @State private var showWorkspacePicker = false
+    @State private var isHardwareOrSoftwareKeyboardShown = false
+    @FocusState private var isComposerFocused: Bool
+
+    private var isKeyboardActive: Bool {
+        isComposerFocused || isHardwareOrSoftwareKeyboardShown
+    }
 
     private var horizontalPadding: CGFloat {
         #if os(iOS)
@@ -22,67 +31,134 @@ struct ChatFeatureView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 16) {
-                    if store.activeMessages.isEmpty && !store.activeReducer.isStreaming {
-                        emptyConversationHero
-                    } else {
-                        if store.activeHasMoreMessages {
-                            Button {
-                                Task { await store.loadOlderMessages() }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    if store.isLoadingOlderMessages {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Image(systemName: "clock.arrow.circlepath")
-                                            .font(.caption)
+            VStack(spacing: 0) {
+                ScrollView {
+                    LazyVStack(spacing: 16) {
+                        if store.activeMessages.isEmpty && !store.activeReducer.isStreaming {
+                            emptyConversationHero
+                        } else {
+                            if store.activeHasMoreMessages {
+                                Button {
+                                    Task { await store.loadOlderMessages() }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if store.isLoadingOlderMessages {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.caption)
+                                        }
+                                        Text(store.isLoadingOlderMessages ? "正在加载更早消息…" : "加载更早消息")
+                                            .font(.caption.weight(.medium))
                                     }
-                                    Text(store.isLoadingOlderMessages ? "正在加载更早消息…" : "加载更早消息")
-                                        .font(.caption.weight(.medium))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .hcPaperCard(cornerRadius: 16)
                                 }
-                                .foregroundStyle(palette.textSecondary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .hcPaperCard(cornerRadius: 16)
+                                .buttonStyle(.plain)
+                                .disabled(store.isLoadingOlderMessages)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(store.isLoadingOlderMessages)
+                            ForEach(store.activeMessages) { message in
+                                ChatMessageRow(message: message)
+                                    .id(message.id)
+                            }
+                            if store.activeReducer.isStreaming {
+                                StreamingTurnRow(reducer: store.activeReducer)
+                                    .id("streaming-turn")
+                            }
                         }
-                        ForEach(store.activeMessages) { message in
-                            ChatMessageRow(message: message)
-                                .id(message.id)
-                        }
-                        if store.activeReducer.isStreaming {
-                            StreamingTurnRow(reducer: store.activeReducer)
-                                .id("streaming-turn")
+
+                        if let error = store.chatError {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.circle.fill")
+                                Text(error)
+                                    .font(.caption)
+                            }
+                            .foregroundStyle(palette.danger)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(palette.danger.opacity(0.10)))
                         }
                     }
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.top, 12)
+                    .padding(.bottom, (!store.activeMessages.isEmpty || store.activeReducer.isStreaming) ? 52 : 16)
+                    .frame(maxWidth: 860)
+                    .frame(maxWidth: .infinity)
+                }
+                .hcSoftScrollEdge()
+                .scrollDismissesKeyboard(.interactively)
+                .overlay(alignment: .bottom) {
+                    if !store.activeMessages.isEmpty || store.activeReducer.isStreaming {
+                        HCGlassEffectGroup(spacing: 8) {
+                            HStack(alignment: .center, spacing: 8) {
+                                if store.activeReducer.isStreaming {
+                                    RunStatusBar(reducer: store.activeReducer)
+                                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                                }
 
-                    if let error = store.chatError {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.circle.fill")
-                            Text(error)
-                                .font(.caption)
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.25)) {
+                                        if store.activeReducer.isStreaming {
+                                            proxy.scrollTo("streaming-turn", anchor: .bottom)
+                                        } else if let lastId = store.activeMessages.last?.id {
+                                            proxy.scrollTo(lastId, anchor: .bottom)
+                                        }
+                                    }
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(palette.textPrimary)
+                                        .frame(width: 34, height: 34)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .hcLiquidGlass(in: Circle(), interactive: true)
+                                .accessibilityLabel("滚动到最新消息")
+                            }
+                            .frame(maxWidth: 860)
+                            .padding(.horizontal, horizontalPadding)
+                            .padding(.bottom, 8)
+                            .frame(maxWidth: .infinity)
                         }
-                        .foregroundStyle(palette.danger)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(palette.danger.opacity(0.10)))
+                        .animation(.easeOut(duration: 0.2), value: store.activeReducer.isStreaming)
                     }
                 }
-                .padding(.horizontal, horizontalPadding)
-                .padding(.top, 12)
-                .padding(.bottom, 16)
-                .frame(maxWidth: 860)
-                .frame(maxWidth: .infinity)
+
+                // Composer docked directly in VStack so it tracks UIKit's keyboard safe area
+                // frame-by-frame with zero gap or ScrollView safeAreaInset lag on iOS 26.
+                HCGlassEffectGroup(spacing: 8) {
+                    GlassChatComposer(
+                        isComposerFocused: $isComposerFocused,
+                        isKeyboardActive: isKeyboardActive
+                    )
+                    .frame(maxWidth: 860)
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.top, 4)
+                    .padding(.bottom, isKeyboardActive ? 4 : 6)
+                    .frame(maxWidth: .infinity)
+                }
+                .background(
+                    LinearGradient(
+                        colors: [
+                            palette.canvas.opacity(0.0),
+                            palette.canvas.opacity(0.92),
+                            palette.canvas,
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+                )
+                .animation(.easeOut(duration: 0.2), value: store.activeFollowUps.count)
             }
             .background(palette.canvas.ignoresSafeArea())
-            .hcSoftScrollEdge()
-            .scrollDismissesKeyboard(.interactively)
             .onChange(of: store.activeMessages.last?.id) { _, lastId in
                 if let lastId {
-                    withAnimation(.easeOut(duration: 0.25)) {
+                    withAnimation(.easeOut(duration: 0.22)) {
                         proxy.scrollTo(lastId, anchor: .bottom)
                     }
                 }
@@ -92,43 +168,45 @@ struct ChatFeatureView: View {
                     proxy.scrollTo("streaming-turn", anchor: .bottom)
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                HCGlassEffectGroup(spacing: 10) {
-                    VStack(alignment: .trailing, spacing: 10) {
-                        if !store.activeMessages.isEmpty || store.activeReducer.isStreaming {
-                            Button {
-                                withAnimation(.easeOut(duration: 0.25)) {
-                                    if store.activeReducer.isStreaming {
-                                        proxy.scrollTo("streaming-turn", anchor: .bottom)
-                                    } else if let lastId = store.activeMessages.last?.id {
-                                        proxy.scrollTo(lastId, anchor: .bottom)
-                                    }
-                                }
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(palette.textPrimary)
-                                    .frame(width: 36, height: 36)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .hcLiquidGlass(in: Circle(), interactive: true)
-                            .accessibilityLabel("滚动到最新消息")
-                        }
-
-                        GlassChatComposer()
+            .onChange(of: store.activeReducer.steps.count) { _, _ in
+                if store.activeReducer.isStreaming {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("streaming-turn", anchor: .bottom)
                     }
-                    .frame(maxWidth: 860)
-                    .padding(.horizontal, horizontalPadding)
-                    .padding(.top, 4)
-                    .padding(.bottom, 6)
-                    .frame(maxWidth: .infinity)
                 }
+            }
+            .onChange(of: store.activeReducer.combinedThinkingText.count) { _, _ in
+                if store.activeReducer.isStreaming {
+                    proxy.scrollTo("streaming-turn", anchor: .bottom)
+                }
+            }
+            .onChange(of: isKeyboardActive) { _, active in
+                store.isChatKeyboardActive = active
+                guard active else { return }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        if store.activeReducer.isStreaming {
+                            proxy.scrollTo("streaming-turn", anchor: .bottom)
+                        } else if let lastId = store.activeMessages.last?.id {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            .onDisappear {
+                store.isChatKeyboardActive = false
             }
         }
         .navigationTitle(store.selectedSession?.name ?? "HappyClaw")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            isHardwareOrSoftwareKeyboardShown = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            isHardwareOrSoftwareKeyboardShown = false
+        }
         #endif
         .toolbar {
             ToolbarItem(placement: .principal) {

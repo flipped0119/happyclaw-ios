@@ -632,7 +632,11 @@ public extension HappyClawAPIClient {
     // MARK: - Model Options Decoding Helpers (1:1 parity with HappyClaw Web ModelSelector)
 
     private static func decodeModelSelectionState(_ env: RawModelSelectionEnvelope) -> SessionModelSelectionState {
-        let connections = buildModelConnections(env.options ?? [])
+        let connections = buildModelConnections(
+            env.options ?? [],
+            pinnedConfigId: env.selectedModelConfigId,
+            pinnedModel: env.selectedModel
+        )
         let flattened = connections.flatMap(\.models)
         let defaultSource = ModelDefaultSource(rawValue: env.default?.source ?? "") ?? .none
         return SessionModelSelectionState(
@@ -649,7 +653,13 @@ public extension HappyClawAPIClient {
         )
     }
 
-    private static func buildModelConnections(_ rawOptions: [RawModelProviderOption]) -> [ModelConnectionOption] {
+    private static let fallbackStandardEfforts = ["low", "medium", "high", "max"]
+
+    private static func buildModelConnections(
+        _ rawOptions: [RawModelProviderOption],
+        pinnedConfigId: String? = nil,
+        pinnedModel: String? = nil
+    ) -> [ModelConnectionOption] {
         var connections: [ModelConnectionOption] = []
         for provider in rawOptions {
             let configId = provider.id ?? UUID().uuidString.lowercased()
@@ -657,10 +667,30 @@ public extension HappyClawAPIClient {
             let kind = ModelConnectionKind(rawValue: provider.kind ?? "") ?? .official
             let needsReauth = provider.codex?.needsReauth ?? false
             let usable = (provider.usable ?? true) && !needsReauth
+            let trimmedOwnModel = provider.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let pinnedForConnection: String? = (pinnedConfigId == configId)
+                ? pinnedModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
             var items: [ModelOptionItem] = []
 
             if kind == .codex, let codex = provider.codex {
                 let codexModels = codex.models ?? []
+                if let pinned = pinnedForConnection,
+                   !pinned.isEmpty,
+                   !codexModels.contains(where: { $0.value == pinned }) {
+                    items.append(ModelOptionItem(
+                        model: pinned,
+                        displayName: pinned,
+                        provider: providerName,
+                        modelConfigId: configId,
+                        connectionKind: .codex,
+                        efforts: [],
+                        defaultEffort: codex.defaultEffort,
+                        effortsSource: codex.source,
+                        usable: usable,
+                        needsReauth: needsReauth
+                    ))
+                }
                 if !codexModels.isEmpty {
                     for entry in codexModels {
                         items.append(ModelOptionItem(
@@ -692,7 +722,66 @@ public extension HappyClawAPIClient {
                     ))
                 }
             } else if let models = provider.models, !models.isEmpty {
+                // Mirror Web ModelSelector.tsx optionRows():
+                // 1) Preserve pinned model if missing from connection list.
+                if let pinned = pinnedForConnection,
+                   !pinned.isEmpty,
+                   pinned != trimmedOwnModel,
+                   !models.contains(where: { $0.id == pinned }) {
+                    items.append(ModelOptionItem(
+                        model: pinned,
+                        displayName: pinned,
+                        provider: providerName,
+                        modelConfigId: configId,
+                        connectionKind: kind,
+                        contextWindow: nil,
+                        efforts: [],
+                        defaultEffort: nil,
+                        effortsSource: nil,
+                        usable: usable,
+                        needsReauth: false
+                    ))
+                }
+                // 2) A relay without a model of its own still exposes the pass-through row.
+                if trimmedOwnModel.isEmpty {
+                    items.append(ModelOptionItem(
+                        model: "",
+                        displayName: "由中转站决定",
+                        provider: providerName,
+                        modelConfigId: configId,
+                        connectionKind: kind,
+                        contextWindow: nil,
+                        efforts: [],
+                        defaultEffort: nil,
+                        effortsSource: nil,
+                        usable: usable,
+                        needsReauth: false
+                    ))
+                } else if !models.contains(where: { $0.id == trimmedOwnModel }) {
+                    // 3) Ensure the connection's own default model is never hidden if absent from models[].
+                    items.append(ModelOptionItem(
+                        model: trimmedOwnModel,
+                        displayName: trimmedOwnModel,
+                        provider: providerName,
+                        modelConfigId: configId,
+                        connectionKind: kind,
+                        contextWindow: nil,
+                        efforts: [],
+                        defaultEffort: nil,
+                        effortsSource: nil,
+                        usable: usable,
+                        needsReauth: false
+                    ))
+                }
                 for entry in models {
+                    let resolvedEfforts: [String]
+                    if let explicit = entry.efforts, !explicit.isEmpty {
+                        resolvedEfforts = explicit
+                    } else if entry.effortsSource == "none" {
+                        resolvedEfforts = fallbackStandardEfforts
+                    } else {
+                        resolvedEfforts = []
+                    }
                     items.append(ModelOptionItem(
                         model: entry.id,
                         displayName: entry.displayName ?? entry.label ?? entry.name ?? entry.id,
@@ -700,7 +789,7 @@ public extension HappyClawAPIClient {
                         modelConfigId: configId,
                         connectionKind: kind,
                         contextWindow: entry.contextWindow,
-                        efforts: entry.efforts ?? [],
+                        efforts: resolvedEfforts,
                         defaultEffort: entry.defaultEffort,
                         effortsSource: entry.effortsSource,
                         usable: usable,
@@ -710,10 +799,9 @@ public extension HappyClawAPIClient {
             } else {
                 // Mirror Web ModelSelector: third_party relays without explicit model list expose
                 // a pass-through row (`model = ""` -> "由中转站决定") or their configured default model.
-                let fallbackModel = provider.model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 items.append(ModelOptionItem(
-                    model: fallbackModel,
-                    displayName: fallbackModel.isEmpty ? "由中转站决定" : fallbackModel,
+                    model: trimmedOwnModel,
+                    displayName: trimmedOwnModel.isEmpty ? "由中转站决定" : trimmedOwnModel,
                     provider: providerName,
                     modelConfigId: configId,
                     connectionKind: kind,

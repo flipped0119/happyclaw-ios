@@ -192,10 +192,11 @@ struct LiveE2ETests {
             let runtimeJid = SessionAddress.runtimeJid(workspaceJid: createdWs.jid, sessionId: createdSession.id)
             let wsStream = await ws.events()
 
-            let wsCollector = Task { () -> (connected: Bool, receivedReply: Bool, streamEvents: Int, finalText: String, wsError: String?) in
+            let wsCollector = Task { () -> (connected: Bool, receivedReply: Bool, streamEvents: Int, thinkingEvents: Int, finalText: String, wsError: String?) in
                 var connected = false
                 var receivedReply = false
                 var streamEvents = 0
+                var thinkingEvents = 0
                 var reducer = StreamTurnReducer()
                 var finalText = ""
                 var wsError: String?
@@ -205,6 +206,8 @@ struct LiveE2ETests {
                     case .connected:
                         connected = true
                         print("[E2E][WS] connected")
+                    case .activeRunSnapshot, .streamSnapshot, .followUpUpdate, .messageDeleted, .messageTrace:
+                        break
                     case let .runStarted(jid, runId):
                         print("[E2E][WS] runStarted jid=\(jid) runId=\(runId ?? "-") (expect \(runtimeJid))")
                         if jid == runtimeJid || jid == createdWs.jid {
@@ -213,6 +216,9 @@ struct LiveE2ETests {
                     case let .streamEvent(jid, payload):
                         if jid == runtimeJid || jid == createdWs.jid {
                             streamEvents += 1
+                            if payload.eventType.hasPrefix("thinking") {
+                                thinkingEvents += 1
+                            }
                             reducer.apply(payload)
                         }
                     case let .agentReply(jid, text, _):
@@ -220,14 +226,14 @@ struct LiveE2ETests {
                         if jid == runtimeJid || jid == createdWs.jid {
                             finalText = text.isEmpty ? reducer.partialText : text
                             receivedReply = true
-                            return (connected, receivedReply, streamEvents, finalText, wsError)
+                            return (connected, receivedReply, streamEvents, thinkingEvents, finalText, wsError)
                         }
                     case let .newMessage(jid, msg):
                         print("[E2E][WS] newMessage jid=\(jid) fromMe=\(msg.isFromMe) len=\(msg.content.count)")
                         if (jid == runtimeJid || jid == createdWs.jid) && msg.isFromMe && !msg.content.isEmpty {
                             finalText = msg.content
                             receivedReply = true
-                            return (connected, receivedReply, streamEvents, finalText, wsError)
+                            return (connected, receivedReply, streamEvents, thinkingEvents, finalText, wsError)
                         }
                     case let .runFinished(jid, _):
                         print("[E2E][WS] runFinished jid=\(jid) partialLen=\(reducer.partialText.count)")
@@ -236,21 +242,21 @@ struct LiveE2ETests {
                                 finalText = reducer.partialText
                                 receivedReply = true
                             }
-                            return (connected, receivedReply, streamEvents, finalText, wsError)
+                            return (connected, receivedReply, streamEvents, thinkingEvents, finalText, wsError)
                         }
                     case let .agentError(jid, err):
                         print("[E2E][WS] agentError jid=\(jid) err=\(err)")
                         if jid == runtimeJid || jid == createdWs.jid {
                             wsError = err
-                            return (connected, receivedReply, streamEvents, finalText, wsError)
+                            return (connected, receivedReply, streamEvents, thinkingEvents, finalText, wsError)
                         }
                     case let .disconnected(reason):
                         print("[E2E][WS] disconnected reason=\(reason ?? "nil")")
                         wsError = "disconnected:\(reason ?? "nil")"
-                        return (connected, receivedReply, streamEvents, finalText, wsError)
+                        return (connected, receivedReply, streamEvents, thinkingEvents, finalText, wsError)
                     }
                 }
-                return (connected, receivedReply, streamEvents, finalText, wsError)
+                return (connected, receivedReply, streamEvents, thinkingEvents, finalText, wsError)
             }
 
             // Wait briefly for WS handshake before posting message
@@ -267,8 +273,8 @@ struct LiveE2ETests {
             print("[E2E] 5/10 sendMessage accepted: msgId=\(sendResp.messageId ?? "-") disposition=\(sendResp.disposition ?? "-")")
 
             // Wait up to 40s for real agent reply via WebSocket (or timeout cleanly)
-            let wsOutcome: (connected: Bool, receivedReply: Bool, streamEvents: Int, finalText: String, wsError: String?) = await withTaskGroup(
-                of: (Bool, Bool, Int, String, String?).self
+            let wsOutcome: (connected: Bool, receivedReply: Bool, streamEvents: Int, thinkingEvents: Int, finalText: String, wsError: String?) = await withTaskGroup(
+                of: (Bool, Bool, Int, Int, String, String?).self
             ) { group in
                 group.addTask {
                     await wsCollector.value
@@ -276,9 +282,9 @@ struct LiveE2ETests {
                 group.addTask {
                     try? await Task.sleep(for: .seconds(40))
                     wsCollector.cancel()
-                    return (false, false, 0, "", "timeout-40s")
+                    return (false, false, 0, 0, "", "timeout-40s")
                 }
-                let first = await group.next() ?? (false, false, 0, "", "cancelled")
+                let first = await group.next() ?? (false, false, 0, 0, "", "cancelled")
                 group.cancelAll()
                 return first
             }
@@ -292,14 +298,127 @@ struct LiveE2ETests {
             if fetchedMessages.count >= 2 {
                 #expect(fetchedMessages.first!.timestamp <= fetchedMessages.last!.timestamp, "fetchMessages must return oldest-first chronological order")
             }
-            // Also verify cursor pagination on home workspace if it has multi-page history
+            // Verify historical turn-trace API if server recorded a trace for this assistant reply (or on home workspace)
+            var verifiedTurnTrace = false
+            if let tracedMsg = fetchedMessages.last(where: { $0.isFromMe && ($0.turnId != nil || $0.hasTrace == true) }),
+               let turnId = tracedMsg.turnId {
+                let trace = try await client.fetchTurnTrace(chatJid: runtimeJid, turnId: turnId)
+                #expect(trace.turnId == turnId)
+                verifiedTurnTrace = true
+                print("[E2E] 6b/10 turn-trace API OK (temp session): turnId=\(turnId) thinkingLen=\(trace.thinking?.count ?? 0) steps=\(trace.steps?.count ?? 0) trace=\(trace.trace?.count ?? 0)")
+            }
+            // Also test real queued follow-ups + second-WS active_run_snapshot/stream_snapshot + follow-up actions mid-run!
+            let followUpProbeResp = try await client.sendMessage(
+                workspaceJid: createdWs.jid,
+                sessionId: createdSession.id,
+                content: "请用 8 个编号要点详细说明 Swift 6 并发与 Actor 隔离，每个要点至少写 2 句话。",
+                followUpBehavior: .queue
+            )
+            #expect(followUpProbeResp.success == true)
+            // Immediately queue 2 follow-up messages while the turn is running
+            try await Task.sleep(for: .milliseconds(500))
+            let q1 = try await client.sendMessage(
+                workspaceJid: createdWs.jid,
+                sessionId: createdSession.id,
+                content: "追问1：请再补充 Sendable 协议要点",
+                followUpBehavior: .queue
+            )
+            let q2 = try await client.sendMessage(
+                workspaceJid: createdWs.jid,
+                sessionId: createdSession.id,
+                content: "追问2：请再补充 MainActor 隔离要点",
+                followUpBehavior: .queue
+            )
+            #expect(q1.success == true)
+            #expect(q2.success == true)
+
+            // Connect a second WebSocket mid-run to verify server pushes active_run_snapshot / stream_snapshot
+            let ws2 = HappyClawWebSocketClient(baseURL: baseURL, sessionToken: sessionToken)
+            let ws2Stream = await ws2.events()
+            let snapProbe = Task { () -> (sawActiveRunSnapshot: Bool, sawStreamSnapshot: Bool) in
+                var sawActive = false
+                var sawStream = false
+                for await ev in ws2Stream {
+                    switch ev {
+                    case let .activeRunSnapshot(runs, _):
+                        if runs.contains(where: { $0.chatJid == runtimeJid || $0.chatJid == createdWs.jid }) {
+                            sawActive = true
+                        }
+                    case let .streamSnapshot(jid, _, snap):
+                        if jid == runtimeJid || jid == createdWs.jid {
+                            sawStream = true
+                            var snapReducer = StreamTurnReducer()
+                            snapReducer.applySnapshot(snap)
+                            #expect(snapReducer.isStreaming == true)
+                        }
+                    default:
+                        break
+                    }
+                    if sawActive && sawStream { break }
+                }
+                return (sawActive, sawStream)
+            }
+            try await Task.sleep(for: .milliseconds(900))
+            let liveFollowUps = try await client.fetchFollowUps(chatJid: runtimeJid)
+            print("[E2E] 6c/10 mid-run follow-ups probe: q1.disposition=\(q1.disposition ?? "-") q2.disposition=\(q2.disposition ?? "-") queuedCount=\(liveFollowUps.count)")
+            if let firstQueued = liveFollowUps.first {
+                let editResp = try await client.actOnFollowUp(
+                    chatJid: runtimeJid,
+                    messageId: firstQueued.id,
+                    action: .edit,
+                    content: "追问1（已编辑）：补充 Sendable"
+                )
+                #expect(editResp.ok == true)
+                if liveFollowUps.count >= 2 {
+                    let moveResp = try await client.actOnFollowUp(
+                        chatJid: runtimeJid,
+                        messageId: liveFollowUps[1].id,
+                        action: .moveUp
+                    )
+                    #expect(moveResp.ok == true)
+                }
+                let cancelResp = try await client.actOnFollowUp(
+                    chatJid: runtimeJid,
+                    messageId: firstQueued.id,
+                    action: .cancel
+                )
+                #expect(cancelResp.ok == true)
+                print("[E2E] 6d/10 follow-up edit/move/cancel actions OK on live server!")
+            }
+            // Stop the long probe run cleanly and inspect snapProbe
+            try await client.stopSession(workspaceJid: createdWs.jid, sessionId: createdSession.id)
+            snapProbe.cancel()
+            await ws2.disconnect()
+            let snapResult = await snapProbe.value
+            print("[E2E] 6e/10 second-WS snapshot sync: activeRunSnapshot=\(snapResult.sawActiveRunSnapshot) streamSnapshot=\(snapResult.sawStreamSnapshot)")
+
+            // Also verify forceReconnect() works cleanly against live WS and no messages were dropped
+            await ws.forceReconnect()
+            try await Task.sleep(for: .milliseconds(400))
+            let postReconnectMessages = try await client.fetchMessages(
+                workspaceJid: createdWs.jid,
+                sessionId: createdSession.id,
+                limit: 30
+            )
+            #expect(postReconnectMessages.count >= fetchedMessages.count, "No previously received messages may be dropped after reconnect")
+
+            // Also verify cursor pagination & real historical turn-trace on home workspace if available
             if let homeWs = existingWorkspaces.first(where: { $0.isMyHome == true || $0.jid == "web:main" }),
                let homeSessions = try? await client.fetchSessions(workspaceJid: homeWs.jid),
                let activeHomeSess = homeSessions.first(where: { $0.lastMessagePreview != nil }) {
                 #expect(!(activeHomeSess.lastMessagePreview ?? "").isEmpty)
-                let page1 = try await client.fetchMessagesPage(workspaceJid: homeWs.jid, sessionId: activeHomeSess.id, limit: 3)
+                let page1 = try await client.fetchMessagesPage(workspaceJid: homeWs.jid, sessionId: activeHomeSess.id, limit: 10)
                 if page1.messages.count >= 2 {
                     #expect(page1.messages.first!.timestamp <= page1.messages.last!.timestamp)
+                }
+                if !verifiedTurnTrace,
+                   let tracedHomeMsg = page1.messages.last(where: { $0.isFromMe && ($0.hasTrace == true || $0.turnId != nil) }),
+                   let turnId = tracedHomeMsg.turnId {
+                    let homeRuntime = SessionAddress.runtimeJid(workspaceJid: homeWs.jid, sessionId: activeHomeSess.id)
+                    let trace = try await client.fetchTurnTrace(chatJid: homeRuntime, turnId: turnId)
+                    #expect(trace.turnId == turnId)
+                    verifiedTurnTrace = true
+                    print("[E2E] 6b/10 turn-trace API OK (home session): turnId=\(turnId) thinkingLen=\(trace.thinking?.count ?? 0) steps=\(trace.steps?.count ?? 0)")
                 }
                 if page1.hasMore, let oldest = page1.messages.first {
                     let page2 = try await client.fetchMessagesPage(

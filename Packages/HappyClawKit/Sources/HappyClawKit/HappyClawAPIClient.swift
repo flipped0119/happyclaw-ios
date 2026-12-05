@@ -342,6 +342,57 @@ public actor HappyClawAPIClient {
         )
     }
 
+    // MARK: - Turn Traces (Historical Thinking & Process Timeline)
+
+    public func fetchTurnTrace(chatJid: String, turnId: String) async throws -> TurnTraceData {
+        let encodedJid = encodePathSegment(chatJid)
+        let encodedTurnId = encodePathSegment(turnId)
+        return try await request(
+            "GET",
+            path: "/api/groups/\(encodedJid)/turn-traces/\(encodedTurnId)"
+        )
+    }
+
+    // MARK: - Follow-Ups Queue (1:1 with HappyClaw Web QueuedFollowUps)
+
+    public func fetchFollowUps(chatJid: String) async throws -> [QueuedFollowUp] {
+        struct FollowUpsEnvelope: Decodable {
+            let items: [QueuedFollowUp]?
+        }
+        let envelope: FollowUpsEnvelope = try await request(
+            "GET",
+            path: "/api/follow-ups",
+            queryItems: [URLQueryItem(name: "chatJid", value: chatJid)]
+        )
+        return envelope.items ?? []
+    }
+
+    public func actOnFollowUp(
+        chatJid: String,
+        messageId: String,
+        action: FollowUpQueueAction,
+        expectedRunId: String? = nil,
+        content: String? = nil
+    ) async throws -> FollowUpActionResponse {
+        struct ActionBody: Encodable {
+            let chatJid: String
+            let action: String
+            let expectedRunId: String?
+            let content: String?
+        }
+        let encodedId = encodePathSegment(messageId)
+        return try await request(
+            "POST",
+            path: "/api/follow-ups/\(encodedId)/action",
+            body: ActionBody(
+                chatJid: chatJid,
+                action: action.rawValue,
+                expectedRunId: expectedRunId,
+                content: content
+            )
+        )
+    }
+
     public func fetchContextUsage(workspaceJid: String, sessionId: String) async throws -> ContextUsage {
         let encoded = encodePathSegment(workspaceJid)
         return try await request(

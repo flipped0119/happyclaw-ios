@@ -24,6 +24,8 @@ public struct HappyClawRootView: View {
 private struct RootContentContainer: View {
     @Environment(AppStore.self) private var store
     @Environment(\.hcPalette) private var palette
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var didMoveAwayFromActive = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -65,6 +67,18 @@ private struct RootContentContainer: View {
             }
         }
         .animation(.spring(response: 0.34, dampingFraction: 0.84), value: store.platformToast)
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .background, .inactive:
+                didMoveAwayFromActive = true
+            case .active:
+                guard didMoveAwayFromActive else { return }
+                didMoveAwayFromActive = false
+                Task { await store.handleAppDidBecomeActive() }
+            @unknown default:
+                break
+            }
+        }
     }
 }
 
@@ -115,6 +129,14 @@ private struct ChatWorkbenchView: View {
     @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
     @State private var didApplyLaunchArgs = false
 
+    private var shouldHideTabBar: Bool {
+        #if os(iOS)
+        return horizontalSizeClass == .compact && store.isChatKeyboardActive
+        #else
+        return false
+        #endif
+    }
+
     var body: some View {
         @Bindable var bindableStore = store
 
@@ -127,6 +149,9 @@ private struct ChatWorkbenchView: View {
             ChatFeatureView()
         }
         .navigationSplitViewStyle(.balanced)
+        #if os(iOS)
+        .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
+        #endif
         .inspector(isPresented: $bindableStore.inspectorPresented) {
             SessionInspectorView()
                 .inspectorColumnWidth(min: 260, ideal: 300, max: 360)

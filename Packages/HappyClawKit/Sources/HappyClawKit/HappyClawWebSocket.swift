@@ -4,8 +4,13 @@ public enum HappyClawSocketEvent: Sendable {
     case connected
     case disconnected(reason: String?)
     case newMessage(chatJid: String, message: ChatMessage)
+    case messageDeleted(chatJid: String, messageId: String)
+    case messageTrace(chatJid: String, messageId: String, turnId: String)
     case agentReply(chatJid: String, text: String, runId: String?)
     case streamEvent(chatJid: String, payload: StreamEventPayload)
+    case activeRunSnapshot(runs: [ActiveRunEntry], queuedChatJids: [String])
+    case streamSnapshot(chatJid: String, runId: String?, snapshot: StreamSnapshotPayload)
+    case followUpUpdate(chatJid: String, items: [QueuedFollowUp], transition: FollowUpTransition?)
     case runStarted(chatJid: String, runId: String?)
     case runFinished(chatJid: String, runId: String?)
     case agentError(chatJid: String, message: String)
@@ -19,7 +24,12 @@ enum WebSocketRawMessage: Sendable {
 protocol WebSocketTransport: Sendable {
     func open() async throws
     func receive() async throws -> WebSocketRawMessage
+    func sendPing() async throws
     func close()
+}
+
+extension WebSocketTransport {
+    func sendPing() async throws {}
 }
 
 private final class URLSessionWebSocketTransport: NSObject, URLSessionWebSocketDelegate, WebSocketTransport, @unchecked Sendable {
@@ -78,6 +88,18 @@ private final class URLSessionWebSocketTransport: NSObject, URLSessionWebSocketD
             return .data(data)
         @unknown default:
             return .data(Data())
+        }
+    }
+
+    func sendPing() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            task.sendPing { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
         }
     }
 
@@ -149,6 +171,7 @@ public actor HappyClawWebSocketClient {
     private var activeTransport: (any WebSocketTransport)?
     private var receiveTask: Task<Void, Never>?
     private var isStopped = false
+    private var immediateReconnectRequested = false
     private var connectionGeneration: UInt64 = 0
 
     public init(baseURL: URL, sessionToken: String, session: URLSession? = nil) {
@@ -195,7 +218,16 @@ public actor HappyClawWebSocketClient {
     public func disconnect() {
         connectionGeneration &+= 1
         isStopped = true
+        immediateReconnectRequested = false
         stopActiveConnection()
+    }
+
+    /// Forces the active transport to cycle immediately without backoff sleep.
+    /// Ideal when returning from iOS background where a suspended TCP socket may be half-open.
+    public func forceReconnect() {
+        guard !isStopped else { return }
+        immediateReconnectRequested = true
+        activeTransport?.close()
     }
 
     private func disconnectIfCurrent(generation: UInt64) {
@@ -244,7 +276,22 @@ public actor HappyClawWebSocketClient {
                     break
                 }
                 backoffSeconds = 1
+                immediateReconnectRequested = false
                 continuation.yield(.connected)
+
+                let pingTask = Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 20_000_000_000)
+                        if Task.isCancelled { break }
+                        do {
+                            try await transport.sendPing()
+                        } catch {
+                            transport.close()
+                            break
+                        }
+                    }
+                }
+                defer { pingTask.cancel() }
 
                 while !Task.isCancelled && !isStopped && generation == connectionGeneration {
                     let message = try await transport.receive()
@@ -272,6 +319,11 @@ public actor HappyClawWebSocketClient {
             }
 
             guard !isStopped && !Task.isCancelled && generation == connectionGeneration else { break }
+            if immediateReconnectRequested {
+                immediateReconnectRequested = false
+                backoffSeconds = 1
+                continue
+            }
             let delay = backoffSeconds
             backoffSeconds = Self.nextBackoffSeconds(after: backoffSeconds)
             try? await sleepHandler(delay)
@@ -321,14 +373,39 @@ public actor HappyClawWebSocketClient {
                 return nil
             }
             let effectiveJid: String
-            if !chatJid.isEmpty {
+            if chatJid.contains("#agent:") {
                 effectiveJid = chatJid
-            } else if let agentId, !agentId.isEmpty, !msg.chatJid.contains("#agent:") {
+            } else if msg.chatJid.contains("#agent:") {
+                effectiveJid = msg.chatJid
+            } else if !chatJid.isEmpty {
+                effectiveJid = chatJid
+            } else if let agentId, !agentId.isEmpty {
                 effectiveJid = SessionAddress.runtimeJid(workspaceJid: msg.chatJid, sessionId: agentId)
             } else {
                 effectiveJid = msg.chatJid
             }
             return .newMessage(chatJid: effectiveJid, message: msg)
+
+        case "message_deleted":
+            guard let messageId = json["messageId"] as? String, !messageId.isEmpty else {
+                return nil
+            }
+            let msgChatJid = (json["messageChatJid"] as? String) ?? ""
+            let effectiveJid = msgChatJid.contains("#agent:") ? msgChatJid : (chatJid.isEmpty ? msgChatJid : chatJid)
+            guard !effectiveJid.isEmpty else { return nil }
+            return .messageDeleted(chatJid: effectiveJid, messageId: messageId)
+
+        case "message_trace":
+            guard let messageId = json["messageId"] as? String,
+                  !messageId.isEmpty,
+                  let turnId = json["turnId"] as? String,
+                  !turnId.isEmpty else {
+                return nil
+            }
+            let msgChatJid = (json["messageChatJid"] as? String) ?? ""
+            let effectiveJid = msgChatJid.contains("#agent:") ? msgChatJid : (chatJid.isEmpty ? msgChatJid : chatJid)
+            guard !effectiveJid.isEmpty else { return nil }
+            return .messageTrace(chatJid: effectiveJid, messageId: messageId, turnId: turnId)
 
         case "agent_reply":
             let text = (json["text"] as? String) ?? ""
@@ -357,9 +434,103 @@ public actor HappyClawWebSocketClient {
                 summary: event["summary"] as? String,
                 statusText: event["statusText"] as? String,
                 progress: event["progress"] as? Bool,
-                questions: questions
+                questions: questions,
+                parentToolUseId: event["parentToolUseId"] as? String,
+                isNested: event["isNested"] as? Bool
             )
             return .streamEvent(chatJid: chatJid, payload: payload)
+
+        case "active_run_snapshot":
+            var runs: [ActiveRunEntry] = []
+            if let rawRuns = json["runs"] as? [[String: Any]] {
+                for entry in rawRuns {
+                    guard let jid = entry["chatJid"] as? String,
+                          let runId = entry["runId"] as? String else { continue }
+                    runs.append(
+                        ActiveRunEntry(
+                            chatJid: jid,
+                            runId: runId,
+                            startedAt: entry["startedAt"] as? String,
+                            phase: entry["phase"] as? String
+                        )
+                    )
+                }
+            }
+            let queued = json["queuedChatJids"] as? [String] ?? []
+            return .activeRunSnapshot(runs: runs, queuedChatJids: queued)
+
+        case "stream_snapshot":
+            guard !chatJid.isEmpty,
+                  let snap = json["snapshot"] as? [String: Any] else {
+                return nil
+            }
+            let runId = json["runId"] as? String
+            var tools: [StreamSnapshotActiveTool] = []
+            if let rawTools = snap["activeTools"] as? [[String: Any]] {
+                for item in rawTools {
+                    guard let toolName = item["toolName"] as? String else { continue }
+                    let toolUseId = (item["toolUseId"] as? String) ?? toolName
+                    tools.append(
+                        StreamSnapshotActiveTool(
+                            toolUseId: toolUseId,
+                            toolName: toolName,
+                            skillName: item["skillName"] as? String,
+                            toolInputSummary: item["toolInputSummary"] as? String,
+                            isNested: (item["isNested"] as? Bool) ?? false
+                        )
+                    )
+                }
+            }
+            var progressEntries: [String] = []
+            if let rawProgress = snap["progress"] as? [[String: Any]] {
+                for item in rawProgress {
+                    if let text = item["text"] as? String, !text.isEmpty {
+                        progressEntries.append(text)
+                    }
+                }
+            }
+            let thinkingStartedAt: TimeInterval?
+            if let num = snap["thinkingStartedAt"] as? Double {
+                thinkingStartedAt = num
+            } else if let num = snap["thinkingStartedAt"] as? Int {
+                thinkingStartedAt = Double(num)
+            } else {
+                thinkingStartedAt = nil
+            }
+            let payload = StreamSnapshotPayload(
+                partialText: (snap["partialText"] as? String) ?? "",
+                thinkingText: (snap["thinkingText"] as? String) ?? "",
+                thinkingDurationMs: snap["thinkingDurationMs"] as? Int,
+                thinkingStartedAt: thinkingStartedAt,
+                isThinking: (snap["isThinking"] as? Bool) ?? false,
+                awaitingModel: (snap["awaitingModel"] as? Bool) ?? false,
+                activeTools: tools,
+                systemStatus: snap["systemStatus"] as? String,
+                turnId: snap["turnId"] as? String,
+                progress: progressEntries
+            )
+            return .streamSnapshot(chatJid: chatJid, runId: runId, snapshot: payload)
+
+        case "follow_up_update":
+            guard !chatJid.isEmpty else { return nil }
+            let items: [QueuedFollowUp]
+            if let rawItems = json["items"],
+               let itemsData = try? JSONSerialization.data(withJSONObject: rawItems),
+               let decoded = try? JSONDecoder().decode([QueuedFollowUp].self, from: itemsData) {
+                items = decoded
+            } else {
+                items = []
+            }
+            let transition: FollowUpTransition?
+            if let rawTransition = json["transition"],
+               !(rawTransition is NSNull),
+               let tData = try? JSONSerialization.data(withJSONObject: rawTransition),
+               let decoded = try? JSONDecoder().decode(FollowUpTransition.self, from: tData) {
+                transition = decoded
+            } else {
+                transition = nil
+            }
+            return .followUpUpdate(chatJid: chatJid, items: items, transition: transition)
 
         case "run_started":
             return .runStarted(chatJid: chatJid, runId: json["runId"] as? String)
