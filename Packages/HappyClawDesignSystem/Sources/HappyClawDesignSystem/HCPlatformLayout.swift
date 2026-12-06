@@ -2,10 +2,17 @@ import SwiftUI
 
 // MARK: - iOS 27.1 iPhone Duo Vertical Toolbar Edge Detection (Adapted from Persona ShellSideRail.swift)
 
+private struct HCToolbarVerticalEdgeKey: EnvironmentKey {
+    static let defaultValue: HorizontalEdge? = nil
+}
+
 public extension EnvironmentValues {
     /// Non-nil when iOS 27.1+ relocates system bars into a vertical side column
     /// (iPhone Duo 5.4" outer display or unfolded landscape pose).
-    @Entry var hcToolbarVerticalEdge: HorizontalEdge? = nil
+    var hcToolbarVerticalEdge: HorizontalEdge? {
+        get { self[HCToolbarVerticalEdgeKey.self] }
+        set { self[HCToolbarVerticalEdgeKey.self] = newValue }
+    }
 }
 
 private struct HCVerticalToolbarEdgeReader: ViewModifier {

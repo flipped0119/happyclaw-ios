@@ -63,6 +63,8 @@ final class HCSharedAppData {
     var interruptFallbackTasks: [String: Task<Void, Never>] = [:]
     var syntheticReplyIdBySessionKey: [String: String] = [:]
     var unmatchedAssistantMessageIdBySessionKey: [String: String] = [:]
+    var completedReplyGenerationBySessionKey: [String: UInt64] = [:]
+    var recentWebSocketMessageIdsBySessionKey: [String: [String]] = [:]
     var pendingStreamDeltas: [String: [StreamEventPayload]] = [:]
     var lastStreamFlushAt: TimeInterval = 0
     var identityCleanupTask: Task<Void, Never>? = nil

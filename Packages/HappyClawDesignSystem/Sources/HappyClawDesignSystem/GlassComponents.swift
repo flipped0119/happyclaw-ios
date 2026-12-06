@@ -21,11 +21,13 @@ public struct HCStatusBadge: View {
     let text: String
     let tone: HCStatusTone
     let showDot: Bool
+    let allowsTruncation: Bool
 
-    public init(_ text: String, tone: HCStatusTone = .neutral, showDot: Bool = false) {
+    public init(_ text: String, tone: HCStatusTone = .neutral, showDot: Bool = false, allowsTruncation: Bool = false) {
         self.text = text
         self.tone = tone
         self.showDot = showDot
+        self.allowsTruncation = allowsTruncation
     }
 
     private var tintColor: Color {
@@ -44,12 +46,14 @@ public struct HCStatusBadge: View {
                 Circle()
                     .fill(tintColor)
                     .frame(width: 6, height: 6)
+                    .fixedSize()
             }
             Text(text)
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
+                .truncationMode(.tail)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: !allowsTruncation, vertical: true)
         .foregroundStyle(tintColor)
         .padding(.horizontal, 9)
         .padding(.vertical, 4)

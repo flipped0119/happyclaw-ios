@@ -518,7 +518,34 @@ public actor HappyClawWebSocketClient {
             } else {
                 effectiveJid = msg.chatJid
             }
-            return .newMessage(chatJid: effectiveJid, message: msg)
+            guard !effectiveJid.isEmpty else { return nil }
+            let resolvedMsg: ChatMessage
+            if msg.chatJid.isEmpty {
+                resolvedMsg = ChatMessage(
+                    id: msg.id,
+                    chatJid: effectiveJid,
+                    sender: msg.sender,
+                    senderName: msg.senderName,
+                    content: msg.content,
+                    timestamp: msg.timestamp,
+                    isFromMe: msg.isFromMe,
+                    turnId: msg.turnId,
+                    hasTrace: msg.hasTrace,
+                    deliveryStatus: msg.deliveryStatus,
+                    deliveryMode: msg.deliveryMode,
+                    deliveryUpdatedAt: msg.deliveryUpdatedAt,
+                    deliveryRunId: msg.deliveryRunId,
+                    clientMessageId: msg.clientMessageId,
+                    sourceKind: msg.sourceKind,
+                    finalizationReason: msg.finalizationReason,
+                    steps: msg.steps,
+                    attachments: msg.attachments,
+                    workflowRuns: msg.workflowRuns
+                )
+            } else {
+                resolvedMsg = msg
+            }
+            return .newMessage(chatJid: effectiveJid, message: resolvedMsg)
 
         case "message_deleted":
             guard let messageId = json["messageId"] as? String, !messageId.isEmpty else {

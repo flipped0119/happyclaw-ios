@@ -460,11 +460,15 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
-        chatJid = try container.decode(String.self, forKey: .chatJid)
-        sender = try container.decode(String.self, forKey: .sender)
-        senderName = try container.decode(String.self, forKey: .senderName)
-        content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
-        timestamp = try container.decode(String.self, forKey: .timestamp)
+        chatJid = (try? container.decodeIfPresent(String.self, forKey: .chatJid)) ?? ""
+        sender = (try? container.decodeIfPresent(String.self, forKey: .sender)) ?? ""
+        senderName = (try? container.decodeIfPresent(String.self, forKey: .senderName)) ?? ""
+        content = (try? container.decodeIfPresent(String.self, forKey: .content)) ?? ""
+        let decodedDeliveryUpdatedAt = try? container.decodeIfPresent(String.self, forKey: .deliveryUpdatedAt)
+        let decodedTimestamp = (try? container.decodeIfPresent(String.self, forKey: .timestamp)) ?? ""
+        // Fall back to deliveryUpdatedAt when timestamp is omitted on sparse frames;
+        // mergeMessageLists also excludes empty timestamps from pagination window bounds.
+        timestamp = decodedTimestamp.isEmpty ? (decodedDeliveryUpdatedAt ?? "") : decodedTimestamp
         if let boolVal = try? container.decodeIfPresent(Bool.self, forKey: .isFromMe) {
             isFromMe = boolVal
         } else if let intVal = try? container.decodeIfPresent(Int.self, forKey: .isFromMe) {
@@ -472,7 +476,7 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
         } else {
             isFromMe = false
         }
-        turnId = try container.decodeIfPresent(String.self, forKey: .turnId)
+        turnId = try? container.decodeIfPresent(String.self, forKey: .turnId)
         if let boolVal = try? container.decodeIfPresent(Bool.self, forKey: .hasTrace) {
             hasTrace = boolVal
         } else if let intVal = try? container.decodeIfPresent(Int.self, forKey: .hasTrace) {
@@ -480,15 +484,16 @@ public struct ChatMessage: Codable, Sendable, Identifiable, Equatable {
         } else {
             hasTrace = nil
         }
-        deliveryStatus = try container.decodeIfPresent(String.self, forKey: .deliveryStatus)
-        deliveryMode = try container.decodeIfPresent(String.self, forKey: .deliveryMode)
-        deliveryUpdatedAt = try container.decodeIfPresent(String.self, forKey: .deliveryUpdatedAt)
-        deliveryRunId = try container.decodeIfPresent(String.self, forKey: .deliveryRunId)
-        clientMessageId = try container.decodeIfPresent(String.self, forKey: .clientMessageId)
-        sourceKind = try container.decodeIfPresent(String.self, forKey: .sourceKind)
-        finalizationReason = try container.decodeIfPresent(String.self, forKey: .finalizationReason)
-        steps = try container.decodeIfPresent([StreamingStep].self, forKey: .steps)
-        workflowRuns = try container.decodeIfPresent([WorkflowRunSnapshot].self, forKey: .workflowRuns)
+        deliveryStatus = try? container.decodeIfPresent(String.self, forKey: .deliveryStatus)
+        deliveryMode = try? container.decodeIfPresent(String.self, forKey: .deliveryMode)
+        deliveryUpdatedAt = decodedDeliveryUpdatedAt
+        deliveryRunId = try? container.decodeIfPresent(String.self, forKey: .deliveryRunId)
+        clientMessageId = try? container.decodeIfPresent(String.self, forKey: .clientMessageId)
+        sourceKind = try? container.decodeIfPresent(String.self, forKey: .sourceKind)
+        finalizationReason = try? container.decodeIfPresent(String.self, forKey: .finalizationReason)
+        // Auxiliary metadata must never drop a persisted assistant reply or fail a REST message page decode.
+        steps = try? container.decodeIfPresent([StreamingStep].self, forKey: .steps)
+        workflowRuns = try? container.decodeIfPresent([WorkflowRunSnapshot].self, forKey: .workflowRuns)
 
         // HappyClaw server stores `attachments` as a JSON-encoded string in SQLite & REST/WS payloads,
         // while optimistic/local payloads may encode it directly as a JSON array. Support both.

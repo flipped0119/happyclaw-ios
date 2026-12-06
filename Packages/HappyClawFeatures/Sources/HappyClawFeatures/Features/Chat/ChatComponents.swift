@@ -304,6 +304,20 @@ struct ChatMessageRow: View {
     }
 }
 
+/// Formats live streaming elapsed duration cleanly (`0:05`, `1:02`, `1:02:05`).
+enum HCStreamingElapsedFormatter {
+    static func format(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let hours = clamped / 3600
+        let mins = (clamped % 3600) / 60
+        let secs = clamped % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
+    }
+}
+
 /// Floating RunStatusBar pill matching Web's live phase + elapsed timer badge above the composer.
 struct RunStatusBar: View {
     @Environment(\.hcPalette) private var palette
@@ -332,25 +346,24 @@ struct RunStatusBar: View {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 7, height: 7)
+                    .fixedSize()
                     .accessibilityLabel(isStopping ? "正在停止" : (reducer.isInterrupted ? "已停止" : "运行中"))
                 Text(labelText)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
-                Text(formatElapsed(elapsedSeconds))
+                    .truncationMode(.tail)
+                Text(HCStreamingElapsedFormatter.format(seconds: elapsedSeconds))
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(palette.textMuted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
             .hcLiquidGlass(in: Capsule(), interactive: false)
         }
-    }
-
-    private func formatElapsed(_ seconds: Int) -> String {
-        let mins = seconds / 60
-        let secs = seconds % 60
-        return String(format: "%d:%02d", mins, secs)
     }
 }
 
@@ -391,27 +404,29 @@ struct StreamingTurnRow: View {
                 Text("HappyClaw")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.textSecondary)
-                HStack(spacing: 5) {
-                    Image(systemName: reducer.isInterrupted ? "stop.circle" : "sparkles")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isStopping ? palette.warning : (reducer.isInterrupted ? palette.textMuted : palette.accent))
-                        .hcSymbolPulse(isActive: isActivelyGenerating)
-                    HCStatusBadge(statusBadgeText, tone: statusBadgeTone, showDot: !reducer.isInterrupted)
-                    if let start = reducer.runStartedAt {
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: reducer.isInterrupted ? "stop.circle" : "sparkles")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(isStopping ? palette.warning : (reducer.isInterrupted ? palette.textMuted : palette.accent))
+                    .hcSymbolPulse(isActive: isActivelyGenerating)
+                HCStatusBadge(statusBadgeText, tone: statusBadgeTone, showDot: !reducer.isInterrupted, allowsTruncation: true)
+                    .layoutPriority(0)
+                Spacer(minLength: 6)
+                if let start = reducer.runStartedAt {
+                    Group {
                         if let frozenAt = reducer.interruptedAt {
                             let sec = max(0, Int(frozenAt.timeIntervalSince(start)))
-                            Text(String(format: "%d:%02d", sec / 60, sec % 60))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(palette.textMuted)
+                            streamingElapsedTimerPill(seconds: sec)
                         } else {
                             TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
                                 let sec = max(0, Int(ctx.date.timeIntervalSince(start)))
-                                Text(String(format: "%d:%02d", sec / 60, sec % 60))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(palette.textMuted)
+                                streamingElapsedTimerPill(seconds: sec)
                             }
                         }
                     }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
                 }
             }
 
@@ -435,6 +450,25 @@ struct StreamingTurnRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.trailing, 12)
+    }
+
+    @ViewBuilder
+    private func streamingElapsedTimerPill(seconds: Int) -> some View {
+        Text(HCStreamingElapsedFormatter.format(seconds: seconds))
+            .font(.caption2.weight(.medium).monospacedDigit())
+            .foregroundStyle(palette.textMuted)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                Capsule()
+                    .fill(palette.surface.opacity(palette.isDark ? 0.85 : 0.95))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(palette.border.opacity(0.6), lineWidth: 0.5)
+                    )
+            )
     }
 
     private var liveThinkingCard: some View {
@@ -1213,19 +1247,102 @@ private struct MarkdownCodeBlockView: View {
     }
 }
 
+// MARK: - Adaptive Composer & Queued Follow-Ups Layout Policy (Issue #33)
+
+public enum HCComposerLayoutPolicy {
+    public struct QueuedListSizing: Equatable, Sendable {
+        public let usesScrollView: Bool
+        public let fixedHeight: CGFloat?
+        public let showFooterHint: Bool
+
+        public init(usesScrollView: Bool, fixedHeight: CGFloat?, showFooterHint: Bool) {
+            self.usesScrollView = usesScrollView
+            self.fixedHeight = fixedHeight
+            self.showFooterHint = showFooterHint
+        }
+    }
+
+    public static func queuedListSizing(
+        itemCount: Int,
+        isKeyboardActive: Bool,
+        hasExpandedOrEditingItem: Bool
+    ) -> QueuedListSizing {
+        guard itemCount > 0 else {
+            return QueuedListSizing(usesScrollView: false, fixedHeight: nil, showFooterHint: false)
+        }
+        if isKeyboardActive {
+            if itemCount == 1 && !hasExpandedOrEditingItem {
+                return QueuedListSizing(usesScrollView: false, fixedHeight: nil, showFooterHint: false)
+            }
+            let height: CGFloat = hasExpandedOrEditingItem
+                ? 136
+                : min(128, max(72, CGFloat(itemCount) * 60))
+            return QueuedListSizing(usesScrollView: true, fixedHeight: height, showFooterHint: false)
+        }
+        if itemCount <= 3 && !hasExpandedOrEditingItem {
+            return QueuedListSizing(usesScrollView: false, fixedHeight: nil, showFooterHint: true)
+        }
+        let height: CGFloat = hasExpandedOrEditingItem
+            ? 220
+            : min(216, max(124, CGFloat(itemCount) * 58))
+        return QueuedListSizing(usesScrollView: true, fixedHeight: height, showFooterHint: true)
+    }
+
+    public static func composerLineLimit(
+        isKeyboardActive: Bool,
+        hasQueuedItems: Bool
+    ) -> ClosedRange<Int> {
+        if isKeyboardActive && hasQueuedItems {
+            return 1 ... 4
+        }
+        if hasQueuedItems {
+            return 2 ... 5
+        }
+        return 2 ... 6
+    }
+
+    public static func composerTextMinHeight(
+        isKeyboardActive: Bool,
+        hasQueuedItems: Bool
+    ) -> CGFloat {
+        (isKeyboardActive && hasQueuedItems) ? 34 : 44
+    }
+
+    public static func composerHorizontalPadding(
+        isRegularWidth: Bool,
+        hasVerticalSideToolbar: Bool
+    ) -> CGFloat {
+        if isRegularWidth { return 20 }
+        return hasVerticalSideToolbar ? 6 : 8
+    }
+
+    public static let composerMaxWidth: CGFloat = 920
+}
+
 // MARK: - Fused Queued Follow-Ups Panel (1:1 Web `QueuedFollowUpsPanel` Inside Top of Composer)
 
 private struct QueuedFollowUpsPanel: View {
     @Environment(AppStore.self) private var store
     @Environment(\.hcPalette) private var palette
     let items: [QueuedFollowUp]
+    let isKeyboardActive: Bool
 
     @State private var isCollapsed = false
     @State private var expandedIds: Set<String> = []
     @State private var editingId: String?
     @State private var editingDraft = ""
 
+    private var hasExpandedOrEditingItem: Bool {
+        editingId != nil || items.contains(where: { expandedIds.contains($0.id) })
+    }
+
     var body: some View {
+        let sizing = HCComposerLayoutPolicy.queuedListSizing(
+            itemCount: items.count,
+            isKeyboardActive: isKeyboardActive,
+            hasExpandedOrEditingItem: hasExpandedOrEditingItem
+        )
+
         VStack(alignment: .leading, spacing: 0) {
             // Header row: "N 条消息已排队，将合并为下一轮" · "收起/展开"
             HStack(spacing: 8) {
@@ -1257,34 +1374,49 @@ private struct QueuedFollowUpsPanel: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, isCollapsed ? 9 : 7)
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, isCollapsed ? 8 : 6)
 
             if !isCollapsed {
-                ScrollView {
-                    VStack(spacing: 6) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            queuedRow(index: index, item: item)
-                        }
+                if sizing.usesScrollView, let fixedHeight = sizing.fixedHeight {
+                    ScrollView {
+                        queuedRowsStack
+                            .padding(.vertical, 2)
                     }
+                    .frame(height: fixedHeight)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, sizing.showFooterHint ? 6 : 8)
+                } else {
+                    queuedRowsStack
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, sizing.showFooterHint ? 6 : 8)
                 }
-                .frame(maxHeight: 220)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
 
-                Text("所有排队消息将在当前回复结束后合并发送")
-                    .hcScaledFont(size: 11)
-                    .foregroundStyle(palette.textMuted)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 9)
+                if sizing.showFooterHint {
+                    Text("所有排队消息将在当前回复结束后合并发送")
+                        .hcScaledFont(size: 11)
+                        .foregroundStyle(palette.textMuted)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.isDark ? Color.white.opacity(0.035) : palette.surface.opacity(0.55))
         .onChange(of: items.map(\.id)) { _, ids in
             if let editingId, !ids.contains(editingId) {
                 self.editingId = nil
                 editingDraft = ""
+            }
+        }
+    }
+
+    private var queuedRowsStack: some View {
+        VStack(spacing: 6) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                queuedRow(index: index, item: item)
             }
         }
     }
@@ -1563,8 +1695,36 @@ struct GlassChatComposer: View {
 
         VStack(spacing: isKeyboardActive ? 0 : 6) {
             if let error = voiceDictation.errorMessage {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .font(.caption).foregroundStyle(palette.danger)
+                Button {
+                    HCHaptics.light()
+                    voiceDictation.dismissError()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                        Text(error)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .opacity(0.75)
+                    }
+                    .foregroundStyle(palette.danger)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(palette.danger.opacity(palette.isDark ? 0.18 : 0.11))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(palette.danger.opacity(0.28), lineWidth: 0.6)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("听写错误：\(error)，轻点关闭")
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if let replying = store.replyingToMessage {
                 HStack(spacing: 10) {
@@ -1668,10 +1828,19 @@ struct GlassChatComposer: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 if !queuedItems.isEmpty {
-                    QueuedFollowUpsPanel(items: queuedItems)
+                    QueuedFollowUpsPanel(items: queuedItems, isKeyboardActive: isKeyboardActive)
                     Divider()
                         .overlay(palette.border.opacity(0.45))
                 }
+
+                let textLineLimit = HCComposerLayoutPolicy.composerLineLimit(
+                    isKeyboardActive: isKeyboardActive,
+                    hasQueuedItems: !queuedItems.isEmpty
+                )
+                let textMinHeight = HCComposerLayoutPolicy.composerTextMinHeight(
+                    isKeyboardActive: isKeyboardActive,
+                    hasQueuedItems: !queuedItems.isEmpty
+                )
 
                 VStack(alignment: .leading, spacing: 8) {
                     ComposerAttachmentPreviewStrip(
@@ -1689,7 +1858,8 @@ struct GlassChatComposer: View {
                         axis: .vertical
                     )
                     .focused(isComposerFocused)
-                    .lineLimit(1 ... 5)
+                    .lineLimit(textLineLimit)
+                    .frame(minHeight: textMinHeight, alignment: .topLeading)
                     .font(.body)
                     .foregroundStyle(palette.textPrimary)
                     .submitLabel(.send)
@@ -1709,8 +1879,8 @@ struct GlassChatComposer: View {
                         sendTapCount += 1
                         Task { await store.sendCurrentDraft() }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, hasAttachments ? 4 : (queuedItems.isEmpty ? 13 : 10))
+                    .padding(.horizontal, 14)
+                    .padding(.top, hasAttachments ? 4 : (queuedItems.isEmpty ? 12 : 9))
 
                     HStack(spacing: 6) {
                         // Model Selector Liquid Glass Pill -> Maximizes width for full model display name
@@ -2075,10 +2245,9 @@ struct GlassChatComposer: View {
             maxSelectionCount: remainingImageSlots,
             matching: .images
         )
-        .onChange(of: voiceDictation.errorMessage) { _, err in
-            if let err, !err.isEmpty {
-                store.showToast(err)
-            }
+        .animation(HCMotion.resolve(HCMotion.quick, reduceMotion: reduceMotion), value: voiceDictation.errorMessage)
+        .onChange(of: store.composerText) { oldValue, newValue in
+            voiceDictation.handleComposerTextChanged(from: oldValue, to: newValue)
         }
         .onDisappear {
             voiceDictation.cancel()

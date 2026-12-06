@@ -455,6 +455,8 @@ public final class AppStore {
     /// Cross-workspace inbox sweep started on foreground resume; at most one runs at a time.
     var foregroundInboxTask: Task<Void, Never>?
     var socketSyncTasks: [UUID: Task<Void, Never>] = [:]
+    var postCompletionRetryTasksBySessionKey: [String: Task<Void, Never>] = [:]
+    var completionSyncDelays: [Duration] = [.milliseconds(200), .milliseconds(700)]
     var pendingStreamDeltas: [String: [StreamEventPayload]] {
         get { sharedData.pendingStreamDeltas }
         set { sharedData.pendingStreamDeltas = newValue }
@@ -492,6 +494,14 @@ public final class AppStore {
     var unmatchedAssistantMessageIdBySessionKey: [String: String] {
         get { sharedData.unmatchedAssistantMessageIdBySessionKey }
         set { sharedData.unmatchedAssistantMessageIdBySessionKey = newValue }
+    }
+    var completedReplyGenerationBySessionKey: [String: UInt64] {
+        get { sharedData.completedReplyGenerationBySessionKey }
+        set { sharedData.completedReplyGenerationBySessionKey = newValue }
+    }
+    var recentWebSocketMessageIdsBySessionKey: [String: [String]] {
+        get { sharedData.recentWebSocketMessageIdsBySessionKey }
+        set { sharedData.recentWebSocketMessageIdsBySessionKey = newValue }
     }
     var pinnedSessionsByKey: [String: SyncedSessionPin] {
         get { sharedData.pinnedSessionsByKey }
@@ -1649,6 +1659,10 @@ public final class AppStore {
             task.cancel()
         }
         socketSyncTasks.removeAll()
+        for (_, task) in postCompletionRetryTasksBySessionKey {
+            task.cancel()
+        }
+        postCompletionRetryTasksBySessionKey.removeAll()
         streamFlushTask?.cancel()
         streamFlushTask = nil
         pendingStreamDeltas = [:]
@@ -1750,6 +1764,8 @@ public final class AppStore {
         replyingToMessageBySessionKey = [:]
         syntheticReplyIdBySessionKey = [:]
         unmatchedAssistantMessageIdBySessionKey = [:]
+        completedReplyGenerationBySessionKey = [:]
+        recentWebSocketMessageIdsBySessionKey = [:]
         selectedWorkspaceJid = nil
         selectedSessionId = nil
         isSwitchingSessionDraft = true

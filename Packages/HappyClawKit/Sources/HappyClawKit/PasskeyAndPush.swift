@@ -107,6 +107,13 @@ public struct WorkflowPhaseSnapshot: Codable, Sendable, Equatable, Identifiable 
         self.title = title
         self.detail = detail
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = (try? container.decodeIfPresent(Int.self, forKey: .index)) ?? 0
+        title = (try? container.decodeIfPresent(String.self, forKey: .title)) ?? ""
+        detail = try? container.decodeIfPresent(String.self, forKey: .detail)
+    }
 }
 
 public struct WorkflowAgentSnapshot: Codable, Sendable, Equatable, Identifiable {
@@ -154,6 +161,23 @@ public struct WorkflowAgentSnapshot: Codable, Sendable, Equatable, Identifiable 
         self.toolCalls = toolCalls
         self.durationMs = durationMs
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        index = (try? container.decodeIfPresent(Int.self, forKey: .index)) ?? 0
+        label = (try? container.decodeIfPresent(String.self, forKey: .label)) ?? ""
+        phaseIndex = try? container.decodeIfPresent(Int.self, forKey: .phaseIndex)
+        phaseTitle = try? container.decodeIfPresent(String.self, forKey: .phaseTitle)
+        agentId = try? container.decodeIfPresent(String.self, forKey: .agentId)
+        model = try? container.decodeIfPresent(String.self, forKey: .model)
+        state = (try? container.decodeIfPresent(String.self, forKey: .state)) ?? "unknown"
+        lastToolName = try? container.decodeIfPresent(String.self, forKey: .lastToolName)
+        lastToolSummary = try? container.decodeIfPresent(String.self, forKey: .lastToolSummary)
+        resultPreview = try? container.decodeIfPresent(String.self, forKey: .resultPreview)
+        tokens = try? container.decodeIfPresent(Int.self, forKey: .tokens)
+        toolCalls = try? container.decodeIfPresent(Int.self, forKey: .toolCalls)
+        durationMs = try? container.decodeIfPresent(Int.self, forKey: .durationMs)
+    }
 }
 
 public struct WorkflowRunSnapshot: Codable, Sendable, Equatable, Identifiable {
@@ -194,6 +218,21 @@ public struct WorkflowRunSnapshot: Codable, Sendable, Equatable, Identifiable {
         self.totalToolCalls = totalToolCalls
         self.phases = phases
         self.agents = agents
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        taskId = try container.decode(String.self, forKey: .taskId)
+        runId = try? container.decodeIfPresent(String.self, forKey: .runId)
+        workflowName = try? container.decodeIfPresent(String.self, forKey: .workflowName)
+        summary = (try? container.decodeIfPresent(String.self, forKey: .summary)) ?? ""
+        status = (try? container.decodeIfPresent(String.self, forKey: .status)) ?? "unknown"
+        durationMs = try? container.decodeIfPresent(Int.self, forKey: .durationMs)
+        agentCount = try? container.decodeIfPresent(Int.self, forKey: .agentCount)
+        totalTokens = try? container.decodeIfPresent(Int.self, forKey: .totalTokens)
+        totalToolCalls = try? container.decodeIfPresent(Int.self, forKey: .totalToolCalls)
+        phases = (try? container.decodeIfPresent([WorkflowPhaseSnapshot].self, forKey: .phases)) ?? []
+        agents = (try? container.decodeIfPresent([WorkflowAgentSnapshot].self, forKey: .agents)) ?? []
     }
 }
 

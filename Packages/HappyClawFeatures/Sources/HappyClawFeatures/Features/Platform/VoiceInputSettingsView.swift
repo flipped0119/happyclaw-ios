@@ -349,9 +349,24 @@ struct VoiceInputSettingsView: View {
                     }
 
                     if let err = testDictation.errorMessage {
-                        Label(err, systemImage: "exclamationmark.triangle.fill")
+                        Button {
+                            HCHaptics.light()
+                            testDictation.dismissError()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                Text(err)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 4)
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .opacity(0.7)
+                            }
                             .font(.caption)
                             .foregroundStyle(palette.danger)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("听写错误：\(err)，轻点关闭")
                     }
                 }
                 .padding(.vertical, 4)
