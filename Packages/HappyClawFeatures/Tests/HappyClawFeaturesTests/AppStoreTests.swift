@@ -3251,7 +3251,8 @@ extension AppStoreTests {
         }
 
         let state = OSAllocatedUnfairLock(initialState: (messagesCalls: 0, followUpsInFlight: false, contextInFlight: false))
-        let releasePass0 = DispatchSemaphore(value: 0)
+        let releaseFollowUps = AsyncStream.makeStream(of: Void.self)
+        let releaseContext = AsyncStream.makeStream(of: Void.self)
 
         MergeRaceURLProtocol.handler = { req in
             let path = req.url?.path ?? ""
@@ -3264,12 +3265,12 @@ extension AppStoreTests {
             }
             if path == "/api/follow-ups" {
                 state.withLock { $0.followUpsInFlight = true }
-                _ = releasePass0.wait(timeout: .now() + 2)
+                for await _ in releaseFollowUps.stream { break }
                 return makeJSONResponse(url: req.url!, body: #"{"items":[]}"#)
             }
             if path.contains("/context-usage") {
                 state.withLock { $0.contextInFlight = true }
-                _ = releasePass0.wait(timeout: .now() + 2)
+                for await _ in releaseContext.stream { break }
                 return makeJSONResponse(url: req.url!, body: #"{"usedTokens":4200,"maxTokens":200000,"percent":2.1}"#)
             }
             return makeJSONResponse(url: req.url!, body: "{}")
@@ -3315,8 +3316,8 @@ extension AppStoreTests {
         )))
 
         // Release both blocked Pass 0 responses.
-        releasePass0.signal()
-        releasePass0.signal()
+        releaseFollowUps.continuation.yield(())
+        releaseContext.continuation.yield(())
 
         await waitUntil(timeoutMs: 2_000) {
             (store.followUpsBySessionKey[key]?.isEmpty ?? false)
