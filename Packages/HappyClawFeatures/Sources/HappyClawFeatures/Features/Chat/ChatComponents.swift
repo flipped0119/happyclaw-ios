@@ -616,9 +616,11 @@ struct RunStatusBar: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(palette.textPrimary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(formatElapsed(elapsedSeconds))
                     .font(.caption2.weight(.semibold).monospacedDigit())
                     .foregroundStyle(palette.textMuted)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -726,28 +728,69 @@ struct StreamingTurnRow: View {
         reducer.steps.last(where: { $0.kind == .thinking })
     }
 
+    @ViewBuilder
+    private var streamingIdentityHeader: some View {
+        HStack(spacing: 8) {
+            HCLiveAgentOrb(size: 22, isActive: isActivelyGenerating)
+            Text("HappyClaw")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
+    @ViewBuilder
+    private var streamingSparkleIcon: some View {
+        Image(systemName: reducer.isInterrupted ? "stop.circle" : "sparkles")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(isStopping ? palette.warning : (reducer.isInterrupted ? palette.textMuted : palette.accent))
+            .hcSymbolPulse(isActive: isActivelyGenerating)
+    }
+
+    @ViewBuilder
+    private var streamingElapsedTimer: some View {
+        if let start = reducer.runStartedAt {
+            if let frozenAt = reducer.interruptedAt {
+                let sec = max(0, Int(frozenAt.timeIntervalSince(start)))
+                Text(String(format: "%d:%02d", sec / 60, sec % 60))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(palette.textMuted)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            } else {
+                HCElapsedTimerLabel(startedAt: start)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                HCLiveAgentOrb(size: 22, isActive: isActivelyGenerating)
-                Text("HappyClaw")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.textSecondary)
-                HStack(spacing: 5) {
-                    Image(systemName: reducer.isInterrupted ? "stop.circle" : "sparkles")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isStopping ? palette.warning : (reducer.isInterrupted ? palette.textMuted : palette.accent))
-                        .hcSymbolPulse(isActive: isActivelyGenerating)
-                    HCStatusBadge(statusBadgeText, tone: statusBadgeTone, showDot: !reducer.isInterrupted)
-                    if let start = reducer.runStartedAt {
-                        if let frozenAt = reducer.interruptedAt {
-                            let sec = max(0, Int(frozenAt.timeIntervalSince(start)))
-                            Text(String(format: "%d:%02d", sec / 60, sec % 60))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(palette.textMuted)
-                        } else {
-                            HCElapsedTimerLabel(startedAt: start)
-                        }
+            // Adaptively stay on one row for short phase labels ("思考中" / "回复中" / "已停止") and
+            // flow the status pill onto a clean second line when a long status message
+            // (e.g. background-task progress) would otherwise crush the "HappyClaw" label.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    streamingIdentityHeader
+                    HStack(spacing: 5) {
+                        streamingSparkleIcon
+                        HCStatusBadge(statusBadgeText, tone: statusBadgeTone, showDot: !reducer.isInterrupted)
+                        streamingElapsedTimer
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        streamingIdentityHeader
+                        Spacer(minLength: 8)
+                        streamingElapsedTimer
+                    }
+                    HStack(alignment: .top, spacing: 6) {
+                        streamingSparkleIcon
+                            .padding(.top, 5)
+                        HCStatusBadge(statusBadgeText, tone: statusBadgeTone, showDot: !reducer.isInterrupted, maxLines: 2)
                     }
                 }
             }
@@ -1248,6 +1291,7 @@ private struct StepsTraceDisclosure: View {
                         case .running: status = .running(step: idx + 1)
                         case .done: status = .completed
                         case .error: status = .failed
+                        case .unknown: status = .pending(step: idx + 1)
                         }
                         var details: [HCTaskItem.Detail] = []
                         if let preview = step.resultPreview, !preview.isEmpty {
@@ -1860,8 +1904,12 @@ private struct QueuedFollowUpsPanel: View {
                             Button("引导当前运行（steer）：把追问交给当前任务") {
                                 Task { _ = await store.actOnFollowUp(messageId: item.id, action: .steer) }
                             }
-                            Button("中断后执行：停止当前任务再执行追问") {
-                                Task { _ = await store.actOnFollowUp(messageId: item.id, action: .interruptAndRun) }
+                            .disabled(isActing || isPromoting)
+                            if store.canInterruptActiveWorkspaceRun {
+                                Button("中断后执行：停止当前任务再执行追问") {
+                                    Task { _ = await store.actOnFollowUp(messageId: item.id, action: .interruptAndRun) }
+                                }
+                                .disabled(isActing || isPromoting)
                             }
                             Divider()
                             Button {

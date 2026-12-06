@@ -3163,6 +3163,541 @@ extension AppStoreTests {
         #expect(store.sessionsByWorkspace["web:home"]?.first?.isPinned == false)
         #expect(store.chatError == nil)
     }
+
+    @Test("selectSession hydrates SWR cached messages immediately, skips files/memory prefetch, and clearActiveHistory evicts cache")
+    func sessionMessagesSWRHydrationSkipsFilesMemoryAndResetEvictsCache() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hc-session-msg-swr-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            MergeRaceURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let gate = MergeRaceGate()
+        defer { gate.release() }
+        let lock = NSLock()
+        nonisolated(unsafe) var requestedPaths: [String] = []
+
+        MergeRaceURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            lock.withLock { requestedPaths.append(path) }
+            if path.hasSuffix("/hydrate") {
+                return makeJSONResponse(url: req.url!, status: 404, body: #"{"error":"Cannot GET hydrate"}"#)
+            }
+            if path.hasSuffix("/messages") {
+                if gate.arrive() == 1 {
+                    await gate.waitForRelease()
+                }
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"messages":[{"id":"m-fresh","chat_jid":"web:home#agent:s1","sender":"a","sender_name":"HappyClaw","content":"最新服务端消息","timestamp":"2026-12-06T02:00:00Z","is_from_me":true}],"hasMore":false}"#
+                )
+            }
+            if path.hasSuffix("/reset-session") {
+                return makeJSONResponse(url: req.url!, body: #"{"success":true}"#)
+            }
+            if path.contains("/files") {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"files":[{"name":"README.md","path":"README.md","type":"file","size":64}]}"#
+                )
+            }
+            if path.contains("/memory") {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"items":[{"id":"mem-1","title":"架构笔记","content":"按需加载","kind":"fact"}]}"#
+                )
+            }
+            return makeJSONResponse(url: req.url!, body: "{}")
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(ServerCredentials(serverURL: "https://claw.example.com", username: "alice", sessionToken: "tok.sig")),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeRaceSession(),
+            stateCacheDirectory: cacheDir,
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "alice")
+        store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok.sig", session: makeRaceSession())
+        store.workspaces = [WorkspaceGroup(jid: "web:home", name: "Home", folder: "main", isHome: true, isMyHome: true)]
+        store.sessionsByWorkspace["web:home"] = [SessionInfo(id: "s1", name: "主对话", status: "idle", createdAt: "2026-12-06T01:00:00Z")]
+
+        let key = "web:home#agent:s1"
+        let cachedMsg = ChatMessage(
+            id: "m-cached",
+            chatJid: key,
+            sender: "u",
+            senderName: "Alice",
+            content: "离线缓存历史消息",
+            timestamp: "2026-12-06T01:00:00Z",
+            isFromMe: false
+        )
+        store.messagesBySessionKey[key] = [cachedMsg]
+        store.persistCachedMessages(for: key)
+        HCStateCache.flush()
+        store.messagesBySessionKey.removeAll()
+
+        // selectSession starts /messages immediately without blocking on disk I/O, while concurrent
+        // SWR hydration paints cached messages before /messages returns.
+        let selectTask = Task { await store.selectSession(workspaceJid: "web:home", sessionId: "s1") }
+        try #require(await gate.waitForArrivals(1))
+        await store.messageCacheHydrateTasks[key]?.value
+        #expect(store.messagesBySessionKey[key]?.first?.id == "m-cached")
+
+        // Release network -> fresh message replaces cache and persists; files/memory endpoints MUST NOT be fetched eagerly.
+        gate.release()
+        await selectTask.value
+        HCStateCache.flush()
+        #expect(store.messagesBySessionKey[key]?.contains(where: { $0.id == "m-fresh" }) == true)
+        let pathsAfterSelect = lock.withLock { requestedPaths }
+        #expect(pathsAfterSelect.contains(where: { $0.contains("/files") }) == false)
+        #expect(pathsAfterSelect.contains(where: { $0.contains("/memory") }) == false)
+
+        // Lazy triggers (Inspector / Memory views) populate workspace files and memory on demand.
+        await store.browseWorkspaceFiles(subpath: "")
+        await store.refreshMemory(workspaceJid: "web:home")
+        #expect(store.activeFiles.map(\.path) == ["README.md"])
+        #expect(store.memoryItems.map(\.id) == ["mem-1"])
+
+        // Resetting active history evicts the disk cache so re-hydration stays empty.
+        await store.clearActiveHistory()
+        HCStateCache.flush()
+        store.messagesBySessionKey.removeAll()
+        await store.hydrateCachedMessagesAsync(for: key)
+        #expect(store.messagesBySessionKey[key] == nil)
+    }
+
+    @Test("reconcileLatestMessagesPage drops disjoint stale cache, handles remote clear, and never caches ephemeral messages")
+    func reconcileLatestMessagesPageGapSafetyRemoteClearAndEphemeralFilter() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hc-gap-safety-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            stateCacheDirectory: cacheDir,
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "carol")
+        let key = "web:home#agent:s-gap"
+
+        func msg(_ id: String, _ ts: String, isFromMe: Bool = false) -> ChatMessage {
+            ChatMessage(id: id, chatJid: key, sender: isFromMe ? "assistant" : "u", senderName: "U", content: id, timestamp: ts, isFromMe: isFromMe)
+        }
+
+        // 1. Disjoint stale cache (m-1..m-2) vs fresh server page (m-201..m-202, hasMore=true):
+        //    MUST drop stale cache instead of creating a permanent gap.
+        store.messagesBySessionKey[key] = [
+            msg("m-1", "2026-12-06T00:01:00Z"),
+            msg("m-2", "2026-12-06T00:02:00Z"),
+        ]
+        let disjointMerged = store.reconcileLatestMessagesPage(
+            fresh: [msg("m-201", "2026-12-06T05:01:00Z"), msg("m-202", "2026-12-06T05:02:00Z")],
+            hasMore: true,
+            for: key
+        )
+        #expect(disjointMerged.map(\.id) == ["m-201", "m-202"])
+        #expect(store.hasMoreMessagesBySessionKey[key] == true)
+
+        // 2. Overlapping in-memory paginated history (m-150 + m-201..m-202) preserves older m-150.
+        store.messagesBySessionKey[key] = [
+            msg("m-150", "2026-12-06T04:00:00Z"),
+            msg("m-201", "2026-12-06T05:01:00Z"),
+            msg("m-202", "2026-12-06T05:02:00Z"),
+        ]
+        let overlapMerged = store.reconcileLatestMessagesPage(
+            fresh: [msg("m-201", "2026-12-06T05:01:00Z"), msg("m-202", "2026-12-06T05:02:00Z"), msg("m-203", "2026-12-06T05:03:00Z")],
+            hasMore: true,
+            for: key
+        )
+        #expect(overlapMerged.map(\.id) == ["m-150", "m-201", "m-202", "m-203"])
+
+        // 3. Authoritative full history (hasMore=false) drops older stale messages.
+        let fullHistory = store.reconcileLatestMessagesPage(
+            fresh: [msg("m-300", "2026-12-06T06:00:00Z")],
+            hasMore: false,
+            for: key
+        )
+        #expect(fullHistory.map(\.id) == ["m-300"])
+        #expect(store.hasMoreMessagesBySessionKey[key] == false)
+
+        // 4. Ephemeral synthetic (`reply-*`) and fallback (`local-*`) messages MUST NOT persist to disk.
+        store.messagesBySessionKey[key] = [
+            msg("m-300", "2026-12-06T06:00:00Z"),
+            msg("reply-run-1", "2026-12-06T06:00:01Z", isFromMe: true),
+            msg("local-tmp-1", "2026-12-06T06:00:02Z"),
+        ]
+        store.persistCachedMessages(for: key)
+        HCStateCache.flush()
+        store.messagesBySessionKey.removeAll()
+        await store.hydrateCachedMessagesAsync(for: key)
+        #expect(store.messagesBySessionKey[key]?.map(\.id) == ["m-300"])
+
+        // 5. Remote `/clear` (fresh=[], hasMore=false) clears in-memory state and evicts disk cache.
+        let cleared = store.reconcileLatestMessagesPage(fresh: [], hasMore: false, for: key)
+        #expect(cleared.isEmpty)
+        #expect(store.messagesBySessionKey[key]?.isEmpty == true)
+        HCStateCache.flush()
+        store.messagesBySessionKey.removeAll()
+        await store.hydrateCachedMessagesAsync(for: key)
+        #expect(store.messagesBySessionKey[key] == nil)
+    }
+
+    @Test("Composer @ autocomplete files stay session-scoped and isolated from Inspector subpath")
+    func autocompleteRootFilesAreSessionScopedAndIsolatedFromInspector() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer {
+            AppStoreMockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var capturedQueries: [String] = []
+        AppStoreMockURLProtocol.handler = { req in
+            let query = req.url?.query ?? ""
+            lock.withLock { capturedQueries.append(query) }
+            if query.contains("agentId=s2") {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"files":[{"name":"session2.md","path":"session2.md","type":"file","size":42}]}"#
+                )
+            }
+            return makeJSONResponse(
+                url: req.url!,
+                body: #"{"files":[{"name":"README.md","path":"README.md","type":"file","size":128}]}"#
+            )
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeMockSession(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok", session: makeMockSession())
+        store.selectedWorkspaceJid = "web:ws1"
+        store.selectedSessionId = "s1"
+
+        // Simulate Inspector navigated into a nested subdirectory.
+        store.currentFilesSubpathByWorkspace["web:ws1"] = "docs/nested"
+        store.filesByWorkspace["web:ws1"] = [
+            WorkspaceFileEntry(name: "nested.md", path: "docs/nested/nested.md", type: "file", size: 10)
+        ]
+
+        // Loading @ autocomplete root files for s1 MUST NOT touch Inspector state.
+        await store.loadAutocompleteRootFilesForActiveSession()
+        #expect(store.activeAutocompleteFiles.map(\.path) == ["README.md"])
+        #expect(store.currentFilesSubpath(for: "web:ws1") == "docs/nested")
+        #expect(store.activeFiles.map(\.path) == ["docs/nested/nested.md"])
+
+        // Switching to session s2 in the same workspace isolates autocomplete files per session.
+        store.selectedSessionId = "s2"
+        #expect(store.activeAutocompleteFiles.isEmpty)
+        await store.loadAutocompleteRootFilesForActiveSession()
+        #expect(store.activeAutocompleteFiles.map(\.path) == ["session2.md"])
+        #expect(store.currentFilesSubpath(for: "web:ws1") == "docs/nested")
+        let queries = lock.withLock { capturedQueries }
+        #expect(queries.allSatisfy { !$0.contains("docs") })
+    }
+
+    @Test("canInterruptActiveWorkspaceRun gates interrupt permission conservatively across workspace roles")
+    func canInterruptActiveWorkspaceRunPermissionMatrix() throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(keychain: InMemoryCredentialStore(), userDefaults: defaults, autoRestore: false, enableWebSocket: false)
+        store.currentUser = UserPublic(id: "u1", username: "bob", role: "member", status: "active")
+
+        store.workspaces = [
+            WorkspaceGroup(jid: "web:ro", name: "RO", folder: "ro", readOnly: true, canModify: true, isOwner: true),
+            WorkspaceGroup(jid: "web:canmod", name: "Mod", folder: "m", canModify: true),
+            WorkspaceGroup(jid: "web:nomod", name: "NoMod", folder: "nm", canModify: false),
+            WorkspaceGroup(jid: "web:owned", name: "Owned", folder: "o", isOwner: true),
+            WorkspaceGroup(jid: "web:other", name: "Other", folder: "x", isOwner: false, ownerId: "u2"),
+            WorkspaceGroup(jid: "web:home", name: "Home", folder: "h", isMyHome: true),
+            WorkspaceGroup(jid: "web:unknown", name: "Unknown", folder: "u"),
+        ]
+
+        store.selectedWorkspaceJid = "web:ro"
+        #expect(store.canInterruptActiveWorkspaceRun == false)
+        store.selectedWorkspaceJid = "web:canmod"
+        #expect(store.canInterruptActiveWorkspaceRun == true)
+        store.selectedWorkspaceJid = "web:nomod"
+        #expect(store.canInterruptActiveWorkspaceRun == false)
+        store.selectedWorkspaceJid = "web:owned"
+        #expect(store.canInterruptActiveWorkspaceRun == true)
+        store.selectedWorkspaceJid = "web:other"
+        #expect(store.canInterruptActiveWorkspaceRun == false)
+        store.selectedWorkspaceJid = "web:home"
+        #expect(store.canInterruptActiveWorkspaceRun == true)
+        store.selectedWorkspaceJid = "web:unknown"
+        #expect(store.canInterruptActiveWorkspaceRun == false)
+
+        // Admin can interrupt non-readOnly workspaces even when not the owner.
+        store.currentUser = UserPublic(id: "u-admin", username: "root", role: "admin", status: "active")
+        store.selectedWorkspaceJid = "web:other"
+        #expect(store.canInterruptActiveWorkspaceRun == true)
+        store.selectedWorkspaceJid = "web:ro"
+        #expect(store.canInterruptActiveWorkspaceRun == false)
+    }
+
+    @Test("actOnFollowUp updates optimistically, rolls back on error, blocks promoting double-tap, and downgrades non-owner interrupt to steer")
+    func actOnFollowUpOptimisticRollbackDoubleTapAndNonOwnerDowngrade() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer {
+            MergeRaceURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let gate = MergeRaceGate()
+        defer { gate.release() }
+        let lock = NSLock()
+        nonisolated(unsafe) var capturedActions: [String] = []
+        nonisolated(unsafe) var shouldFailAction = true
+
+        MergeRaceURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path.contains("/follow-ups/") && path.hasSuffix("/action") {
+                let data = req.httpBody ?? req.httpBodyStream.map { stream in
+                    stream.open(); defer { stream.close() }
+                    var bytes = Data(); var buffer = [UInt8](repeating: 0, count: 1024)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        if count <= 0 { break }
+                        bytes.append(contentsOf: buffer.prefix(count))
+                    }
+                    return bytes
+                } ?? Data()
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let act = obj["action"] as? String {
+                    lock.withLock { capturedActions.append(act) }
+                }
+                if gate.arrive() == 1 {
+                    await gate.waitForRelease()
+                }
+                let fail = lock.withLock { shouldFailAction }
+                return makeJSONResponse(
+                    url: req.url!,
+                    status: fail ? 500 : 200,
+                    body: fail ? #"{"ok":false,"error":"busy"}"# : #"{"ok":true}"#
+                )
+            }
+            if path == "/api/follow-ups" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"items":[{"id":"fu-1","chat_jid":"web:shared#agent:s1","sender":"u1","sender_name":"Bob","content":"排队问题","timestamp":"2026-12-06T02:00:00Z","delivery_status":"queued"}]}"#
+                )
+            }
+            return makeJSONResponse(url: req.url!, body: "{}")
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeRaceSession(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok.sig", session: makeRaceSession())
+        store.currentUser = UserPublic(id: "u1", username: "bob", role: "member", status: "active")
+        store.workspaces = [WorkspaceGroup(jid: "web:shared", name: "Shared", folder: "shared", canModify: false, isOwner: false)]
+        store.selectedWorkspaceJid = "web:shared"
+        store.selectedSessionId = "s1"
+        let key = try #require(store.activeSessionKey)
+        store.followUpsBySessionKey[key] = [
+            QueuedFollowUp(id: "fu-1", chatJid: key, sender: "u1", senderName: "Bob", content: "排队问题", timestamp: "2026-12-06T02:00:00Z", deliveryStatus: "queued")
+        ]
+
+        // 1. Non-owner requests .interruptAndRun -> informs user via toast, optimistically marks promoting with downgraded "steer", and sends "steer".
+        let firstTask = Task { await store.actOnFollowUp(messageId: "fu-1", action: .interruptAndRun) }
+        try #require(await gate.waitForArrivals(1))
+        #expect(store.platformToast?.contains("引导运行") == true)
+        #expect(store.followUpsBySessionKey[key]?.first?.deliveryStatus == "promoting")
+        #expect(store.followUpsBySessionKey[key]?.first?.deliveryMode == "steer")
+
+        // 2. Duplicate tap while promoting is ignored cleanly.
+        #expect(await store.actOnFollowUp(messageId: "fu-1", action: .steer) == false)
+
+        // 3. Server returns 500 -> rolls back optimistic promoting status back to queued.
+        gate.release()
+        #expect(await firstTask.value == false)
+        #expect(store.followUpsBySessionKey[key]?.first?.deliveryStatus == "queued")
+        #expect(lock.withLock { capturedActions } == ["steer"])
+    }
+
+    @Test("Prefetch turn trace failures stay silent without marking turnTraceFailedKeys")
+    func prefetchTurnTraceFailuresStaySilentWhileExplicitRetryRecovers() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer {
+            AppStoreMockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var attempts = 0
+        AppStoreMockURLProtocol.handler = { req in
+            let count = lock.withLock { attempts += 1; return attempts }
+            if count == 1 {
+                return makeJSONResponse(url: req.url!, status: 500, body: #"{"error":"temporary"}"#)
+            }
+            return makeJSONResponse(url: req.url!, body: #"{"turn_id":"turn-pre-1","thinking":"预取恢复成功"}"#)
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeMockSession(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok.sig", session: makeMockSession())
+        store.selectedWorkspaceJid = "web:home"
+        store.selectedSessionId = "s1"
+
+        let msg = ChatMessage(
+            id: "m-pre",
+            chatJid: "web:home#agent:s1",
+            sender: "assistant",
+            senderName: "HappyClaw",
+            content: "回复",
+            timestamp: "2026-12-06T02:00:00Z",
+            isFromMe: true,
+            turnId: "turn-pre-1",
+            hasTrace: true
+        )
+
+        // Prefetch failure MUST NOT show failed banner state.
+        await store.loadTurnTrace(for: msg, force: false, isPrefetch: true)
+        #expect(store.didFailTurnTrace(for: msg) == false)
+        #expect(store.turnTrace(for: msg) == nil)
+
+        // Subsequent explicit user tap loads normally without needing force=true.
+        await store.loadTurnTrace(for: msg)
+        #expect(store.turnTrace(for: msg)?.thinking == "预取恢复成功")
+    }
+
+    @Test("Slow disk hydrate finishing after authoritative empty reconcile never resurrects stale messages")
+    func slowDiskHydrateNeverResurrectsAuthoritativelyEmptySession() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "dana")
+        let key = "web:home#agent:s-empty-race"
+        let staleMsg = ChatMessage(
+            id: "m-stale",
+            chatJid: key,
+            sender: "u",
+            senderName: "Dana",
+            content: "旧缓存消息",
+            timestamp: "2026-12-06T00:01:00Z",
+            isFromMe: false
+        )
+
+        let gate = MergeRaceGate()
+        defer { gate.release() }
+
+        // Start a slow disk hydrate while messagesBySessionKey[key] is nil.
+        let hydrateTask = Task {
+            await store.hydrateCachedMessagesAsync(for: key) { _, _ in
+                _ = gate.arrive()
+                await gate.waitForRelease()
+                return [staleMsg]
+            }
+        }
+        try #require(await gate.waitForArrivals(1))
+
+        // Server authoritatively responds with empty history (e.g., remote /clear) before disk read returns.
+        let reconciled = store.reconcileLatestMessagesPage(fresh: [], hasMore: false, for: key)
+        #expect(reconciled.isEmpty)
+        #expect(store.messagesBySessionKey[key] == [])
+
+        // Release the slow disk read -> MUST bail out and leave messages empty.
+        gate.release()
+        await hydrateTask.value
+        #expect(store.messagesBySessionKey[key] == [])
+    }
+
+    @Test("scheduleInterruptFallback reconciles via fetchMessagesPage, updates hasMore, drops disjoint stale cache, and persists")
+    func interruptFallbackReconcilesPageUpdatesHasMoreAndPersistsCache() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hc-interrupt-fallback-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            AppStoreMockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        AppStoreMockURLProtocol.handler = { req in
+            if (req.url?.path ?? "").hasSuffix("/messages") {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"messages":[{"id":"m-server-200","chat_jid":"web:home#agent:s-int","sender":"assistant","sender_name":"HappyClaw","content":"已中断的最终回复","timestamp":"2026-12-06T05:00:00Z","is_from_me":true,"finalization_reason":"interrupted"}],"hasMore":false}"#
+                )
+            }
+            return makeJSONResponse(url: req.url!, body: "{}")
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeMockSession(),
+            stateCacheDirectory: cacheDir,
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "erin")
+        store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok", session: makeMockSession())
+
+        let key = "web:home#agent:s-int"
+        store.messagesBySessionKey[key] = [
+            ChatMessage(id: "m-stale-1", chatJid: key, sender: "u", senderName: "Erin", content: "陈旧缓存", timestamp: "2026-12-06T00:01:00Z", isFromMe: false)
+        ]
+        store.hasMoreMessagesBySessionKey[key] = true
+        store.stoppingSessionKeys.insert(key)
+        var reducer = StreamTurnReducer()
+        reducer.start()
+        reducer.apply(StreamEventPayload(eventType: "text_delta", text: "部分输出"))
+        reducer.apply(StreamEventPayload(eventType: "status", statusText: "interrupted"))
+        store.reducerBySessionKey[key] = reducer
+
+        store.scheduleInterruptFallback(for: key, generation: store.loginGeneration, delay: .milliseconds(10))
+        await store.interruptFallbackTasks[key]?.value
+        HCStateCache.flush()
+
+        #expect(store.stoppingSessionKeys.contains(key) == false)
+        #expect(store.reducerBySessionKey[key]?.isInterrupted == false)
+        #expect(store.hasMoreMessagesBySessionKey[key] == false)
+        #expect(store.messagesBySessionKey[key]?.map(\.id) == ["m-server-200"])
+
+        // Confirm reconciled page was persisted to SWR disk cache.
+        store.messagesBySessionKey.removeAll()
+        await store.hydrateCachedMessagesAsync(for: key)
+        #expect(store.messagesBySessionKey[key]?.map(\.id) == ["m-server-200"])
+    }
 }
 
 /// Holds the first request until the test releases it, making request ordering deterministic.

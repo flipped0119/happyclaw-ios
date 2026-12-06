@@ -276,4 +276,33 @@ struct StreamStepsTests {
         #expect(decoded.finalizationReason == "interrupted")
         #expect(decoded.isInterruptedPartial == true)
     }
+
+    @Test("StreamingStep decodes snake_case fields, kind/status aliases, object tool_input, and deterministic fallback IDs")
+    func resilientStepKindStatusAndSnakeCaseDecoding() throws {
+        let json = """
+        [
+          { "kind": "thought", "status": "in_progress", "text": "思考中" },
+          { "kind": "function_call", "status": "failed", "tool_name": "Bash", "tool_input": { "cmd": "ls" }, "tool_use_id": "tu-1", "is_error": true },
+          { "kind": "subagent", "status": "completed", "task_id": "t-1", "task_description": "调研", "duration_ms": 950.4 },
+          { "kind": "commentary", "status": "future_state", "text": "阶段进展" }
+        ]
+        """
+        let decoded1 = try JSONDecoder().decode([StreamingStep].self, from: Data(json.utf8))
+        let decoded2 = try JSONDecoder().decode([StreamingStep].self, from: Data(json.utf8))
+        #expect(decoded1.count == 4)
+        #expect(decoded1[0].kind == .thinking)
+        #expect(decoded1[0].status == .running)
+        #expect(decoded1[0].id == decoded2[0].id)
+        #expect(decoded1[1].kind == .tool)
+        #expect(decoded1[1].status == .error)
+        #expect(decoded1[1].toolName == "Bash")
+        #expect(decoded1[1].toolInput?.contains("ls") == true)
+        #expect(decoded1[1].toolUseId == "tu-1")
+        #expect(decoded1[2].kind == .task)
+        #expect(decoded1[2].status == .done)
+        #expect(decoded1[2].taskId == "t-1")
+        #expect(decoded1[2].durationMs == 950)
+        #expect(decoded1[3].kind == .text)
+        #expect(decoded1[3].status == .unknown)
+    }
 }

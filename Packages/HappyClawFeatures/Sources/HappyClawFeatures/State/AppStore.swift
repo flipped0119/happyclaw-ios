@@ -156,6 +156,10 @@ public final class AppStore {
         get { sharedData.hasMoreMessagesBySessionKey }
         set { sharedData.hasMoreMessagesBySessionKey = newValue }
     }
+    var authoritativeMessageReconcileGenBySessionKey: [String: Int] {
+        get { sharedData.authoritativeMessageReconcileGenBySessionKey }
+        set { sharedData.authoritativeMessageReconcileGenBySessionKey = newValue }
+    }
     public var isLoadingOlderMessages: Bool = false
     public var reducerBySessionKey: [String: StreamTurnReducer] {
         get { sharedData.reducerBySessionKey }
@@ -468,6 +472,7 @@ public final class AppStore {
     }
     let refreshCoalescer = HCCoalescedRefresh()
     var backgroundWarmupTask: Task<Void, Never>?
+    @ObservationIgnored var tracePrefetchTask: Task<Void, Never>?
     /// Cross-workspace inbox sweep started on foreground resume; at most one runs at a time.
     var foregroundInboxTask: Task<Void, Never>?
     var socketSyncTasks: [UUID: Task<Void, Never>] = [:]
@@ -489,6 +494,8 @@ public final class AppStore {
         set { sharedData.wsClient = newValue }
     }
     @ObservationIgnored var wsListenerTask: Task<Void, Never>?
+    @ObservationIgnored var messageCacheHydrateTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var messageCachePersistTasks: [String: Task<Void, Never>] = [:]
     var lastAppActiveRefreshAt: ContinuousClock.Instant?
     var draftSaveTask: Task<Void, Never>?
     var cloudObserver: (any NSObjectProtocol)?
@@ -625,6 +632,7 @@ public final class AppStore {
 
     deinit {
         wsListenerTask?.cancel()
+        tracePrefetchTask?.cancel()
     }
 
     // MARK: - Derived State
@@ -788,6 +796,212 @@ public final class AppStore {
     public var activeFiles: [WorkspaceFileEntry] {
         guard let wsJid = selectedWorkspaceJid else { return [] }
         return filesByWorkspace[wsJid] ?? []
+    }
+
+    /// Root-level file list scoped strictly to the active `(workspaceJid, sessionId)` for `@`
+    /// composer autocomplete, isolated from the Inspector file browser's `currentFilesSubpath`.
+    public var activeAutocompleteFiles: [WorkspaceFileEntry] {
+        if isDemoMode { return HappyClawFixtures.files }
+        guard let key = activeSessionKey else { return [] }
+        return sharedData.autocompleteRootFilesBySessionKey[key] ?? []
+    }
+
+    public var isLoadingActiveAutocompleteFiles: Bool {
+        guard let key = activeSessionKey else { return false }
+        return sharedData.loadingAutocompleteFileKeys.contains(key)
+    }
+
+    public func loadAutocompleteRootFilesForActiveSession() async {
+        let generation = loginGeneration
+        guard let wsJid = selectedWorkspaceJid, let sid = selectedSessionId, let key = activeSessionKey else { return }
+        if isDemoMode {
+            sharedData.autocompleteRootFilesBySessionKey[key] = HappyClawFixtures.files
+            return
+        }
+        guard let client = apiClient else { return }
+        guard !sharedData.loadingAutocompleteFileKeys.contains(key) else { return }
+        let request = UUID()
+        sharedData.autocompleteFileRequestsBySessionKey[key] = request
+        sharedData.loadingAutocompleteFileKeys.insert(key)
+        defer {
+            if self.loginGeneration == generation, sharedData.autocompleteFileRequestsBySessionKey[key] == request {
+                sharedData.loadingAutocompleteFileKeys.remove(key)
+            }
+        }
+        do {
+            let entries = try await client.fetchFiles(workspaceJid: wsJid, sessionId: sid, subpath: "")
+            guard self.isCurrentGeneration(generation),
+                  sharedData.autocompleteFileRequestsBySessionKey[key] == request
+            else { return }
+            sharedData.autocompleteRootFilesBySessionKey[key] = entries
+        } catch {
+            // Autocomplete file loading is opportunistic; never clobber chatError or Inspector state.
+        }
+    }
+
+    /// Conservative permission check for destructive `interrupt_and_run` follow-up actions.
+    /// Shared/read-only workspaces default to non-interruptible (`steer` only) unless ownership or
+    /// explicit modification permission is confirmed. On older servers that omit `canModify`/`isOwner`/`ownerId`,
+    /// non-home non-admin workspaces safely degrade to `steer` only.
+    public var canInterruptActiveWorkspaceRun: Bool {
+        if isDemoMode { return true }
+        guard let workspace = selectedWorkspace else { return false }
+        if workspace.readOnly == true { return false }
+        if let canModify = workspace.canModify { return canModify }
+        let isAdmin = currentUser?.role == "admin"
+        if let isOwner = workspace.isOwner { return isOwner || isAdmin }
+        if let ownerId = workspace.ownerId, let userId = currentUser?.id {
+            return ownerId == userId || isAdmin
+        }
+        return workspace.isMyHome == true || isAdmin
+    }
+
+    /// Ephemeral local-only messages (`reply-*` streaming syntheses, `local-*` fallback sends, or
+    /// `pending-*` optimistic bubbles) must never be written to the on-disk SWR cache so they cannot
+    /// survive across launches or duplicate persisted server rows.
+    static func isEphemeralMessage(_ message: ChatMessage) -> Bool {
+        message.id.hasPrefix("reply-") || message.id.hasPrefix("local-") || message.id.hasPrefix("pending-")
+    }
+
+    func sessionMessagesCacheKey(for sessionKey: String) -> String {
+        let host = serverURLString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let userId = currentUser?.id ?? currentUser?.username ?? ""
+        let scoped = "\(identityNamespace)|\(host)|\(userId)|\(sessionKey)"
+        let digest = SHA256.hash(data: Data(scoped.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return "session_messages_\(digest)"
+    }
+
+    func messageCacheKey(for sessionKey: String) -> String? {
+        sessionMessagesCacheKey(for: sessionKey)
+    }
+
+    /// Reconciles an authoritative server message page against current in-memory state.
+    /// - Prunes ONLY stale IDs that came from an unconfirmed disk-cache SWR placeholder and are
+    ///   absent from the server page (so cleared histories and deleted messages never resurrect).
+    /// - Preserves any in-flight WebSocket messages or optimistic `pending-*` bubbles that arrived
+    ///   while the REST hydration request was in flight, then merges cleanly via `mergeMessageLists`.
+    func reconcileServerMessages(
+        fresh: [ChatMessage],
+        existing: [ChatMessage],
+        for sessionKey: String
+    ) -> [ChatMessage] {
+        let placeholderIds = cachePlaceholderIdsBySessionKey.removeValue(forKey: sessionKey) ?? []
+        serverConfirmedSessions.insert(sessionKey)
+
+        let freshIds = Set(fresh.map(\.id))
+        let prunedExisting = existing.filter { msg in
+            if placeholderIds.contains(msg.id) && !freshIds.contains(msg.id) {
+                return false
+            }
+            return true
+        }
+        if fresh.isEmpty {
+            return prunedExisting
+        }
+        return mergeMessageLists(fresh: fresh, existing: prunedExisting)
+    }
+
+    func markAuthoritativeMessageReconcile(for sessionKey: String) {
+        authoritativeMessageReconcileGenBySessionKey[sessionKey, default: 0] &+= 1
+        messageCacheHydrateTasks.removeValue(forKey: sessionKey)?.cancel()
+    }
+
+    func hydrateCachedMessagesAsync(
+        for sessionKey: String,
+        loader: (@Sendable (String, URL?) async -> [ChatMessage]?)? = nil
+    ) async {
+        guard !isDemoMode else { return }
+        guard loader != nil || enableMessageDiskCache else { return }
+        // Only hydrate sessions not yet populated in memory (`nil`).
+        // Authoritatively reconciled empty sessions hold `[]` (non-nil) and must never resurrect disk snapshots.
+        guard messagesBySessionKey[sessionKey] == nil else { return }
+        let generation = loginGeneration
+        let reconcileGen = authoritativeMessageReconcileGenBySessionKey[sessionKey] ?? 0
+        let cacheKey = sessionMessagesCacheKey(for: sessionKey)
+        let directory = stateCacheDirectory
+        let cached: [ChatMessage]?
+        if let loader {
+            cached = await loader(cacheKey, directory)
+        } else {
+            cached = await HCStateCache.loadAsync(
+                cacheKey,
+                as: [ChatMessage].self,
+                in: directory
+            )
+        }
+        guard let cached else { return }
+        guard isCurrentGeneration(generation), !Task.isCancelled else { return }
+        guard (authoritativeMessageReconcileGenBySessionKey[sessionKey] ?? 0) == reconcileGen else { return }
+        guard messagesBySessionKey[sessionKey] == nil else { return }
+        let persistedOnly = cached.filter { !Self.isEphemeralMessage($0) }
+        guard !persistedOnly.isEmpty else { return }
+        cachePlaceholderIdsBySessionKey[sessionKey] = Set(persistedOnly.map(\.id))
+        messagesBySessionKey[sessionKey] = persistedOnly
+        if activeSessionKey == sessionKey {
+            requestScrollToBottom()
+        }
+    }
+
+    @discardableResult
+    func scheduleHydrateCachedMessages(for sessionKey: String) -> Task<Void, Never>? {
+        guard !isDemoMode, enableMessageDiskCache else { return nil }
+        guard messagesBySessionKey[sessionKey] == nil else { return nil }
+        messageCacheHydrateTasks[sessionKey]?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.hydrateCachedMessagesAsync(for: sessionKey)
+            guard !Task.isCancelled else { return }
+            self.messageCacheHydrateTasks[sessionKey] = nil
+        }
+        messageCacheHydrateTasks[sessionKey] = task
+        return task
+    }
+
+    @discardableResult
+    func hydrateCachedMessagesIfNeeded(for sessionKey: String) -> Task<Void, Never>? {
+        guard !isDemoMode,
+              enableMessageDiskCache,
+              !serverConfirmedSessions.contains(sessionKey),
+              (messagesBySessionKey[sessionKey] ?? []).isEmpty else { return nil }
+        return scheduleHydrateCachedMessages(for: sessionKey)
+    }
+
+    func persistCachedMessages(for sessionKey: String) {
+        guard !isDemoMode, enableMessageDiskCache else { return }
+        messageCachePersistTasks[sessionKey]?.cancel()
+        messageCachePersistTasks[sessionKey] = nil
+        let messages = (messagesBySessionKey[sessionKey] ?? []).filter { !Self.isEphemeralMessage($0) }
+        let snapshot = Array(messages.suffix(100))
+        if snapshot.isEmpty {
+            evictCachedMessages(for: sessionKey)
+            return
+        }
+        HCStateCache.saveIfChanged(
+            sessionMessagesCacheKey(for: sessionKey),
+            value: snapshot,
+            in: stateCacheDirectory
+        )
+    }
+
+    func schedulePersistCachedMessages(for sessionKey: String, delay: Duration = .milliseconds(450)) {
+        guard !isDemoMode, enableMessageDiskCache else { return }
+        let generation = loginGeneration
+        messageCachePersistTasks[sessionKey]?.cancel()
+        messageCachePersistTasks[sessionKey] = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled, self.isCurrentGeneration(generation) else { return }
+            self.messageCachePersistTasks[sessionKey] = nil
+            self.persistCachedMessages(for: sessionKey)
+        }
+    }
+
+    func evictCachedMessages(for sessionKey: String) {
+        messageCachePersistTasks[sessionKey]?.cancel()
+        messageCachePersistTasks[sessionKey] = nil
+        guard enableMessageDiskCache else { return }
+        HCStateCache.remove(sessionMessagesCacheKey(for: sessionKey), in: stateCacheDirectory)
     }
 
     // MARK: - Persistence
@@ -1805,6 +2019,10 @@ public final class AppStore {
         sharedData.apnsRegistrationRequest = UUID()
         registeredAPNsToken = nil
         let previousCleanup = identityCleanupTask
+        for (_, task) in messageCacheHydrateTasks { task.cancel() }
+        messageCacheHydrateTasks.removeAll()
+        for (_, task) in messageCachePersistTasks { task.cancel() }
+        messageCachePersistTasks.removeAll()
         HCStateCache.clearAll(in: stateCacheDirectory)
         if clearCredentials { keychain.clear() }
         // Drafts are identity-scoped durable data. Logout only retires the composer
@@ -1815,6 +2033,8 @@ public final class AppStore {
         }
         backgroundWarmupTask?.cancel()
         backgroundWarmupTask = nil
+        tracePrefetchTask?.cancel()
+        tracePrefetchTask = nil
         foregroundInboxTask?.cancel()
         foregroundInboxTask = nil
         for (_, task) in socketSyncTasks {
@@ -1900,6 +2120,7 @@ public final class AppStore {
         serverConfirmedSessions.removeAll()
         cachePlaceholderIdsBySessionKey.removeAll()
         hasMoreMessagesBySessionKey = [:]
+        authoritativeMessageReconcileGenBySessionKey = [:]
         isLoadingOlderMessages = false
         reducerBySessionKey = [:]
         contextUsageBySessionKey = [:]
@@ -1921,6 +2142,9 @@ public final class AppStore {
         filesByWorkspace = [:]
         sharedData.fileRequestsByWorkspace = [:]
         currentFilesSubpathByWorkspace = [:]
+        sharedData.autocompleteRootFilesBySessionKey = [:]
+        sharedData.autocompleteFileRequestsBySessionKey = [:]
+        sharedData.loadingAutocompleteFileKeys = []
         isLoadingFiles = false
         badgePreferenceRequest = UUID()
         requestingBadgePermission = false
@@ -2009,6 +2233,8 @@ public final class AppStore {
                 expandedWorkspaces.insert(savedWs)
                 if let savedSid, sessionsByWorkspace[savedWs]?.contains(where: { $0.id == savedSid }) == true {
                     selectedSessionId = savedSid
+                    let key = SessionAddress.runtimeJid(workspaceJid: savedWs, sessionId: savedSid)
+                    scheduleHydrateCachedMessages(for: key)
                 }
             }
         }

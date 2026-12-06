@@ -79,6 +79,9 @@ public struct WorkspaceGroup: Codable, Sendable, Identifiable, Hashable {
     public let lastMessageTime: String?
     public let readOnly: Bool?
     public let customCwd: String?
+    public let canModify: Bool?
+    public let isOwner: Bool?
+    public let ownerId: String?
 
     public init(
         jid: String,
@@ -96,7 +99,10 @@ public struct WorkspaceGroup: Codable, Sendable, Identifiable, Hashable {
         pinnedAt: String? = nil,
         lastMessageTime: String? = nil,
         readOnly: Bool? = false,
-        customCwd: String? = nil
+        customCwd: String? = nil,
+        canModify: Bool? = nil,
+        isOwner: Bool? = nil,
+        ownerId: String? = nil
     ) {
         self.jid = jid
         self.name = name
@@ -114,6 +120,9 @@ public struct WorkspaceGroup: Codable, Sendable, Identifiable, Hashable {
         self.lastMessageTime = lastMessageTime
         self.readOnly = readOnly
         self.customCwd = customCwd
+        self.canModify = canModify
+        self.isOwner = isOwner
+        self.ownerId = ownerId
     }
 
     public var isPinned: Bool {
@@ -138,7 +147,10 @@ public struct WorkspaceGroup: Codable, Sendable, Identifiable, Hashable {
             pinnedAt: pinnedAt,
             lastMessageTime: lastMessageTime,
             readOnly: readOnly,
-            customCwd: customCwd
+            customCwd: customCwd,
+            canModify: canModify,
+            isOwner: isOwner,
+            ownerId: ownerId
         )
     }
 }
@@ -827,11 +839,29 @@ public struct TurnTraceData: Codable, Sendable, Equatable {
     public let createdAt: String?
 
     enum CodingKeys: String, CodingKey {
-        case thinking, steps, trace
+        case thinking, reasoning, steps, trace, data
         case turnId = "turn_id"
+        case turnIdCamel = "turnId"
         case thinkingDurationMs = "thinking_duration_ms"
+        case thinkingDurationMsCamel = "thinkingDurationMs"
         case stepsDropped = "steps_dropped"
+        case stepsDroppedCamel = "stepsDropped"
         case createdAt = "created_at"
+        case createdAtCamel = "createdAt"
+    }
+
+    private struct LossyStepElement: Decodable {
+        let step: StreamingStep?
+        init(from decoder: Decoder) throws {
+            step = try? StreamingStep(from: decoder)
+        }
+    }
+
+    private struct LossyTraceRecordElement: Decodable {
+        let record: TurnTraceEventRecord?
+        init(from decoder: Decoder) throws {
+            record = try? TurnTraceEventRecord(from: decoder)
+        }
     }
 
     public init(
@@ -850,6 +880,76 @@ public struct TurnTraceData: Codable, Sendable, Equatable {
         self.trace = trace
         self.stepsDropped = stepsDropped
         self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let root = try decoder.container(keyedBy: CodingKeys.self)
+        let c: KeyedDecodingContainer<CodingKeys>
+        if let nested = try? root.nestedContainer(keyedBy: CodingKeys.self, forKey: .trace) {
+            c = nested
+        } else if let nested = try? root.nestedContainer(keyedBy: CodingKeys.self, forKey: .data) {
+            c = nested
+        } else {
+            c = root
+        }
+
+        turnId = (try? c.decodeIfPresent(String.self, forKey: .turnId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .turnIdCamel))
+            ?? ""
+        thinking = (try? c.decodeIfPresent(String.self, forKey: .thinking))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .reasoning))
+        if let ms = try? c.decodeIfPresent(Int.self, forKey: .thinkingDurationMs) {
+            thinkingDurationMs = ms
+        } else if let ms = try? c.decodeIfPresent(Int.self, forKey: .thinkingDurationMsCamel) {
+            thinkingDurationMs = ms
+        } else if let msDouble = (try? c.decodeIfPresent(Double.self, forKey: .thinkingDurationMs))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .thinkingDurationMsCamel)) {
+            thinkingDurationMs = Int(msDouble)
+        } else {
+            thinkingDurationMs = nil
+        }
+
+        if let lossySteps = try? c.decodeIfPresent([LossyStepElement].self, forKey: .steps) {
+            steps = lossySteps.compactMap(\.step)
+        } else {
+            steps = nil
+        }
+
+        if let lossyRecords = try? c.decodeIfPresent([LossyTraceRecordElement].self, forKey: .trace) {
+            trace = lossyRecords.compactMap(\.record)
+        } else {
+            trace = nil
+        }
+
+        stepsDropped = (try? c.decodeIfPresent(Int.self, forKey: .stepsDropped))
+            ?? (try? c.decodeIfPresent(Int.self, forKey: .stepsDroppedCamel))
+        createdAt = (try? c.decodeIfPresent(String.self, forKey: .createdAt))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .createdAtCamel))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(turnId, forKey: .turnId)
+        try c.encodeIfPresent(thinking, forKey: .thinking)
+        try c.encodeIfPresent(thinkingDurationMs, forKey: .thinkingDurationMs)
+        try c.encodeIfPresent(steps, forKey: .steps)
+        try c.encodeIfPresent(trace, forKey: .trace)
+        try c.encodeIfPresent(stepsDropped, forKey: .stepsDropped)
+        try c.encodeIfPresent(createdAt, forKey: .createdAt)
+    }
+
+    /// Returns a copy with `fallbackTurnId` filled in when the server omitted `turn_id`.
+    public func withTurnId(_ fallbackTurnId: String) -> TurnTraceData {
+        guard turnId.isEmpty, !fallbackTurnId.isEmpty else { return self }
+        return TurnTraceData(
+            turnId: fallbackTurnId,
+            thinking: thinking,
+            thinkingDurationMs: thinkingDurationMs,
+            steps: steps,
+            trace: trace,
+            stepsDropped: stepsDropped,
+            createdAt: createdAt
+        )
     }
 
     /// Unified steps representation combining persisted `steps`, `thinking`, and fallback `trace` records.

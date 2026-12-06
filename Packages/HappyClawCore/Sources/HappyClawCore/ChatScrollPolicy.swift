@@ -64,4 +64,30 @@ public enum HCChatScrollPolicy {
         let threshold = isStreaming ? streamingBottomDetectionThreshold : bottomDetectionThreshold
         return distanceFromBottom > threshold && (!isStreaming || !isFollowing)
     }
+
+    public enum BottomScrollBehavior: Equatable, Sendable {
+        case ignore
+        case settleWithoutAnimation
+        case animateToBottom
+    }
+
+    /// Decides whether scrolling to the bottom should be skipped, snapped without animation,
+    /// or animated smoothly. Initial empty-to-populated session loads and unsettled session
+    /// switches MUST snap without animation so `LazyVStack` + `.defaultScrollAnchor(.bottom)`
+    /// materializes the bottom-most rows instead of stranding the viewport in blank offset space.
+    public static func resolveBottomScroll(
+        hasMessages: Bool,
+        hasSettledInitialScroll: Bool,
+        previousTailId: String?,
+        newTailId: String?
+    ) -> BottomScrollBehavior {
+        guard hasMessages else { return .ignore }
+        if !hasSettledInitialScroll {
+            return .settleWithoutAnimation
+        }
+        if previousTailId == nil, newTailId != nil {
+            return .settleWithoutAnimation
+        }
+        return .animateToBottom
+    }
 }

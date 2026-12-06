@@ -68,7 +68,7 @@ struct ComposerAutocompleteOverlay: View {
             }
         case let .file(q, _):
             query = q
-            all = store.activeFiles.filter { !$0.isDirectory }.map {
+            all = store.activeAutocompleteFiles.filter { !$0.isDirectory }.map {
                 .init(id: $0.path, replacement: "@\"" + $0.path + "\" ", title: $0.name, subtitle: $0.path)
             }
         }
@@ -76,32 +76,46 @@ struct ComposerAutocompleteOverlay: View {
         return Array(all.filter { $0.replacement != store.composerText }.filter { query.isEmpty || ($0.title + " " + $0.subtitle).localizedCaseInsensitiveContains(query) }.prefix(8))
     }
 
+    private var fileAutocompleteTaskId: String? {
+        guard case .file = trigger, let sessionKey = store.activeSessionKey else { return nil }
+        return sessionKey
+    }
+
     var body: some View {
         let options = Self.choices(trigger: trigger, store: store)
-        if !options.isEmpty {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
-                            if index == 0 || (option.id.hasPrefix("skill:") && !options[index - 1].id.hasPrefix("skill:")) {
-                                Text(sectionTitle(option)).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
+        Group {
+            if !options.isEmpty {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                                if index == 0 || (option.id.hasPrefix("skill:") && !options[index - 1].id.hasPrefix("skill:")) {
+                                    Text(sectionTitle(option)).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 12).padding(.vertical, 6)
+                                }
+                                Button { apply(option) } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(option.title).font(.caption.weight(.semibold))
+                                        Text(option.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
+                                        .background(index == selection ? Color.accentColor.opacity(0.16) : Color.clear)
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain).id(option.id).accessibilityLabel(option.title + "，" + option.subtitle)
                             }
-                            Button { apply(option) } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(option.title).font(.caption.weight(.semibold))
-                                    Text(option.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
-                                    .background(index == selection ? Color.accentColor.opacity(0.16) : Color.clear)
-                                    .contentShape(Rectangle())
-                            }.buttonStyle(.plain).id(option.id).accessibilityLabel(option.title + "，" + option.subtitle)
                         }
-                    }
-                }.frame(maxHeight: 200)
-                    .onChange(of: selection) { _, index in
-                        if options.indices.contains(index) { proxy.scrollTo(options[index].id) }
-                    }
-            }.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    }.frame(maxHeight: 200)
+                        .onChange(of: selection) { _, index in
+                            if options.indices.contains(index) { proxy.scrollTo(options[index].id) }
+                        }
+                }.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        .task(id: fileAutocompleteTaskId) {
+            guard fileAutocompleteTaskId != nil,
+                  store.activeAutocompleteFiles.isEmpty,
+                  !store.isLoadingActiveAutocompleteFiles,
+                  !store.isDemoMode else { return }
+            await store.loadAutocompleteRootFilesForActiveSession()
         }
     }
     private func sectionTitle(_ option: ComposerAutocompleteChoice) -> String {

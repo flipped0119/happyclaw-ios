@@ -6,6 +6,8 @@ import Foundation
 /// - Cleared completely on sign-out so no account data lingers on disk.
 public enum HCStateCache {
     private static let writeQueue = DispatchQueue(label: "io.happyclaw.ios.state-cache", qos: .utility)
+    private static let generationLock = NSLock()
+    private nonisolated(unsafe) static var clearGenerations: [String: UInt64] = [:]
 
     private static let encoder: JSONEncoder = {
         let enc = JSONEncoder()
@@ -13,10 +15,27 @@ public enum HCStateCache {
         return enc
     }()
 
-    private static func fileURL(for key: String, directory: URL? = nil) -> URL? {
-        guard let base = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+    private static func resolvedDirectory(_ directory: URL?) -> URL? {
+        directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("happyclaw-state", isDirectory: true)
-        else {
+    }
+
+    private static func directoryKey(for dir: URL) -> String {
+        dir.standardizedFileURL.path
+    }
+
+    private static func currentGeneration(for dir: URL) -> UInt64 {
+        let key = directoryKey(for: dir)
+        return generationLock.withLock { clearGenerations[key] ?? 0 }
+    }
+
+    private static func bumpGeneration(for dir: URL) {
+        let key = directoryKey(for: dir)
+        generationLock.withLock { clearGenerations[key, default: 0] &+= 1 }
+    }
+
+    private static func fileURL(for key: String, directory: URL? = nil) -> URL? {
+        guard let base = resolvedDirectory(directory) else {
             return nil
         }
         let safe = String(key.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? $0 : "_" })
@@ -37,38 +56,85 @@ public enum HCStateCache {
         writeQueue.sync {}
     }
 
-    public static func saveIfChanged<T: Encodable & Sendable>(_ key: String, value: T, in directory: URL? = nil) {
+    /// Reads and decodes a cached snapshot off the caller's actor on the serial cache queue,
+    /// preserving read-your-own-writes ordering with `saveIfChanged`, `remove`, and `clearAll`.
+    /// Dispatches at `.userInitiated` QoS so GCD priority inheritance boosts any queued `.utility`
+    /// write ahead of this read and avoids priority inversion on user-initiated session switches.
+    public static func loadAsync<T: Decodable & Sendable>(
+        _ key: String,
+        as type: T.Type = T.self,
+        in directory: URL? = nil
+    ) async -> T? {
         guard let url = fileURL(for: key, directory: directory) else {
+            return nil
+        }
+        return await withCheckedContinuation { continuation in
+            writeQueue.async(qos: .userInitiated) {
+                guard let data = try? Data(contentsOf: url) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let decoded = try? JSONDecoder().decode(T.self, from: data)
+                continuation.resume(returning: decoded)
+            }
+        }
+    }
+
+    public static func saveIfChanged<T: Encodable & Sendable>(_ key: String, value: T, in directory: URL? = nil) {
+        guard let dir = resolvedDirectory(directory),
+              let url = fileURL(for: key, directory: dir)
+        else {
             return
         }
+        let expectedGeneration = currentGeneration(for: dir)
         writeQueue.async {
-            guard let data = try? encoder.encode(value) else { return }
+            guard currentGeneration(for: dir) == expectedGeneration else {
+                return
+            }
+            guard let data = try? encoder.encode(value) else {
+                return
+            }
+            guard currentGeneration(for: dir) == expectedGeneration else {
+                return
+            }
             writeBytesIfChanged(data, to: url)
         }
     }
 
     public static func saveSync<T: Encodable>(_ key: String, value: T, in directory: URL? = nil) {
-        guard let url = fileURL(for: key, directory: directory),
+        guard let dir = resolvedDirectory(directory),
+              let url = fileURL(for: key, directory: dir),
               let data = try? encoder.encode(value)
         else {
             return
         }
+        let expectedGeneration = currentGeneration(for: dir)
         writeQueue.sync {
+            guard currentGeneration(for: dir) == expectedGeneration else {
+                return
+            }
             writeBytesIfChanged(data, to: url)
         }
     }
 
     public static func remove(_ key: String, in directory: URL? = nil) {
-        guard let url = fileURL(for: key, directory: directory) else { return }
+        guard let dir = resolvedDirectory(directory),
+              let url = fileURL(for: key, directory: dir)
+        else { return }
+        let expectedGeneration = currentGeneration(for: dir)
         writeQueue.async {
+            guard currentGeneration(for: dir) == expectedGeneration else {
+                return
+            }
             try? FileManager.default.removeItem(at: url)
         }
     }
 
     public static func clearAll(in directory: URL? = nil) {
-        let dir = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("happyclaw-state", isDirectory: true)
-        guard let dir else { return }
+        guard let dir = resolvedDirectory(directory) else { return }
+        // Advance generation synchronously before draining `writeQueue` so any enqueued
+        // `saveIfChanged` or `remove` block from before sign-out is dropped instead of racing.
+        bumpGeneration(for: dir)
         writeQueue.sync {
             try? FileManager.default.removeItem(at: dir)
         }
@@ -81,10 +147,11 @@ public enum HCStateCache {
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         #if os(iOS)
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUnlessOpen]
         #else
-        try? data.write(to: url, options: .atomic)
+        let writeOptions: Data.WritingOptions = [.atomic]
         #endif
+        try? data.write(to: url, options: writeOptions)
     }
 }
 

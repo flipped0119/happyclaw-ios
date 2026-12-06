@@ -336,8 +336,7 @@ extension AppStore {
             for await result in group {
                 guard isCurrentGeneration(generation), !Task.isCancelled else { group.cancelAll(); return }
                 if let page = result.page {
-                    messagesBySessionKey[result.key] = mergeMessageLists(fresh: page.messages, existing: messagesBySessionKey[result.key] ?? [])
-                    hasMoreMessagesBySessionKey[result.key] = page.hasMore || (hasMoreMessagesBySessionKey[result.key] ?? false)
+                    _ = reconcileLatestMessagesPage(fresh: page.messages, hasMore: page.hasMore, for: result.key)
                     for trace in result.traces { turnTracesByKey[turnTraceCacheKey(chatJid: result.key, turnId: trace.turnId)] = trace }
                 }
                 if let error = result.error { errors.append(error) }
