@@ -10,17 +10,20 @@ public enum StepKind: String, Codable, Sendable {
     case text
 
     public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = (try? container.decode(String.self))?.lowercased() ?? ""
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
         switch raw {
         case "thinking", "reasoning", "thought":
             self = .thinking
+        case "tool", "tool_use", "tool_call", "function_call":
+            self = .tool
         case "task", "subagent", "agent":
             self = .task
-        case "text", "commentary", "progress":
+        case "text", "commentary", "progress", "output":
             self = .text
         default:
-            self = .tool
+            self = .text
         }
     }
 }
@@ -29,18 +32,21 @@ public enum StepStatus: String, Codable, Sendable {
     case running
     case done
     case error
+    case unknown
 
     public init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let raw = (try? container.decode(String.self))?.lowercased() ?? ""
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
         switch raw {
-        case "done", "completed", "success", "ok":
+        case "running", "in_progress", "started", "pending":
+            self = .running
+        case "done", "completed", "complete", "success", "succeeded", "finished", "ok":
             self = .done
-        case "error", "failed", "stopped":
+        case "error", "failed", "failure", "cancelled", "canceled", "stopped":
             self = .error
         default:
-            // Preserve unknown/in-flight statuses as `.running` so active steps never falsely flip to `.done`.
-            self = .running
+            self = .unknown
         }
     }
 }
@@ -137,105 +143,146 @@ public struct StreamingStep: Codable, Sendable, Identifiable, Equatable {
         self.questions = questions
     }
 
-    enum CodingKeys: String, CodingKey {
-        case id, kind, at, endedAt, status, text, title, durationMs
-        case toolUseId, toolName, skillName, summary, resultPreview
-        case taskId, commentary, progress, questions
-    }
-
-    private enum SnakeCodingKeys: String, CodingKey {
-        case endedAt = "ended_at"
-        case durationMs = "duration_ms"
-        case toolUseId = "tool_use_id"
-        case toolName = "tool_name"
-        case skillName = "skill_name"
-        case resultPreview = "result_preview"
-        case taskId = "task_id"
-        case timestamp
-        case detail
-        case isError = "is_error"
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, at, status, text, title, summary, commentary, progress, questions
+        case timestamp, detail
+        case endedAt, endedAtSnake = "ended_at"
+        case durationMs, durationMsSnake = "duration_ms"
+        case toolUseId, toolUseIdSnake = "tool_use_id"
+        case toolInput, toolInputSnake = "tool_input"
+        case toolName, toolNameSnake = "tool_name"
+        case skillName, skillNameSnake = "skill_name"
+        case resultPreview, resultPreviewSnake = "result_preview"
+        case taskId, taskIdSnake = "task_id"
+        case isError, isErrorSnake = "is_error"
     }
 
     public init(from decoder: Decoder) throws {
-        let camel = try decoder.container(keyedBy: CodingKeys.self)
-        let snake = try decoder.container(keyedBy: SnakeCodingKeys.self)
-
-        let decodedKind = (try? camel.decodeIfPresent(StepKind.self, forKey: .kind)) ?? .tool
-        let decodedAt = (try? camel.decodeIfPresent(TimeInterval.self, forKey: .at))
-            ?? (try? snake.decodeIfPresent(TimeInterval.self, forKey: .timestamp))
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedToolName = (try? c.decodeIfPresent(String.self, forKey: .toolName))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .toolNameSnake))
+        let decodedToolUseId = (try? c.decodeIfPresent(String.self, forKey: .toolUseId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .toolUseIdSnake))
+        let decodedTaskId = (try? c.decodeIfPresent(String.self, forKey: .taskId))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .taskIdSnake))
+        let decodedText = try? c.decodeIfPresent(String.self, forKey: .text)
+        let decodedTitle = try? c.decodeIfPresent(String.self, forKey: .title)
+        let decodedSummary = try? c.decodeIfPresent(String.self, forKey: .summary)
+        let decodedAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .at))
+            ?? (try? c.decodeIfPresent(TimeInterval.self, forKey: .timestamp))
             ?? 0
-        let decodedToolUseId = (try? camel.decodeIfPresent(String.self, forKey: .toolUseId))
-            ?? (try? snake.decodeIfPresent(String.self, forKey: .toolUseId))
-        let decodedTaskId = (try? camel.decodeIfPresent(String.self, forKey: .taskId))
-            ?? (try? snake.decodeIfPresent(String.self, forKey: .taskId))
-        let decodedToolName = (try? camel.decodeIfPresent(String.self, forKey: .toolName))
-            ?? (try? snake.decodeIfPresent(String.self, forKey: .toolName))
-        let decodedText = try? camel.decodeIfPresent(String.self, forKey: .text)
-        let decodedTitle = try? camel.decodeIfPresent(String.self, forKey: .title)
-        let decodedSummary = try? camel.decodeIfPresent(String.self, forKey: .summary)
 
-        self.kind = decodedKind
-        self.at = decodedAt
-        if let explicitId = (try? camel.decodeIfPresent(String.self, forKey: .id)), !explicitId.isEmpty {
-            self.id = explicitId
-        } else if let decodedToolUseId, !decodedToolUseId.isEmpty {
-            self.id = decodedToolUseId
-        } else if let decodedTaskId, !decodedTaskId.isEmpty {
-            self.id = decodedTaskId
+        let decodedKind: StepKind
+        if let explicitKind = try? c.decodeIfPresent(StepKind.self, forKey: .kind) {
+            decodedKind = explicitKind
+        } else if decodedToolName != nil || decodedToolUseId != nil {
+            decodedKind = .tool
+        } else if decodedTaskId != nil {
+            decodedKind = .task
         } else {
-            // Deterministic content-scoped ID using bitPattern (never traps on extreme TimeInterval values).
-            let seed = "\(decodedKind.rawValue)|\(decodedAt.bitPattern)|\(decodedToolName ?? "")|\(decodedTitle ?? "")|\(decodedSummary ?? "")|\(decodedText?.prefix(64) ?? "")"
-            let hash = seed.utf8.reduce(UInt64(14695981039346656037)) { acc, byte in
-                (acc ^ UInt64(byte)) &* 1099511628211
-            }
-            self.id = String(format: "step-%@-%llx", decodedKind.rawValue, hash)
+            decodedKind = .text
         }
-        self.endedAt = (try? camel.decodeIfPresent(TimeInterval.self, forKey: .endedAt))
-            ?? (try? snake.decodeIfPresent(TimeInterval.self, forKey: .endedAt))
-        if let explicitStatus = try? camel.decodeIfPresent(StepStatus.self, forKey: .status) {
-            self.status = explicitStatus
-        } else if (try? snake.decodeIfPresent(Bool.self, forKey: .isError)) == true {
-            self.status = .error
+        kind = decodedKind
+        at = decodedAt
+
+        endedAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .endedAt))
+            ?? (try? c.decodeIfPresent(TimeInterval.self, forKey: .endedAtSnake))
+
+        if let explicitStatus = try? c.decodeIfPresent(StepStatus.self, forKey: .status) {
+            status = explicitStatus
+        } else if ((try? c.decodeIfPresent(Bool.self, forKey: .isError)) ?? (try? c.decodeIfPresent(Bool.self, forKey: .isErrorSnake))) == true {
+            status = .error
         } else {
-            self.status = .done
+            status = .done
         }
-        self.text = decodedText
-        self.title = decodedTitle
-        self.durationMs = (try? camel.decodeIfPresent(Int.self, forKey: .durationMs))
-            ?? (try? snake.decodeIfPresent(Int.self, forKey: .durationMs))
-        self.toolUseId = decodedToolUseId
-        self.toolName = decodedToolName
-        self.skillName = (try? camel.decodeIfPresent(String.self, forKey: .skillName))
-            ?? (try? snake.decodeIfPresent(String.self, forKey: .skillName))
-        self.summary = decodedSummary
-        self.resultPreview = (try? camel.decodeIfPresent(String.self, forKey: .resultPreview))
-            ?? (try? snake.decodeIfPresent(String.self, forKey: .resultPreview))
-            ?? (try? snake.decodeIfPresent(String.self, forKey: .detail))
-        self.taskId = decodedTaskId
-        self.commentary = try? camel.decodeIfPresent(Bool.self, forKey: .commentary)
-        self.progress = try? camel.decodeIfPresent(Bool.self, forKey: .progress)
-        self.questions = try? camel.decodeIfPresent([StepQuestion].self, forKey: .questions)
+
+        text = decodedText
+        title = decodedTitle
+        if let dur = (try? c.decodeIfPresent(Int.self, forKey: .durationMs))
+            ?? (try? c.decodeIfPresent(Int.self, forKey: .durationMsSnake)) {
+            durationMs = dur
+        } else if let durDouble = (try? c.decodeIfPresent(Double.self, forKey: .durationMs))
+            ?? (try? c.decodeIfPresent(Double.self, forKey: .durationMsSnake)),
+                  durDouble.isFinite {
+            durationMs = Int(durDouble)
+        } else {
+            durationMs = nil
+        }
+
+        toolUseId = decodedToolUseId
+        if let rawInput = (try? c.decodeIfPresent(String.self, forKey: .toolInput))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .toolInputSnake)) {
+            toolInput = rawInput
+        } else if let anyInput = (try? c.decodeIfPresent(HCJSON.self, forKey: .toolInput))
+            ?? (try? c.decodeIfPresent(HCJSON.self, forKey: .toolInputSnake)),
+                  let encoded = try? JSONEncoder().encode(anyInput),
+                  let str = String(data: encoded, encoding: .utf8) {
+            toolInput = str
+        } else {
+            toolInput = nil
+        }
+        toolName = decodedToolName
+        skillName = (try? c.decodeIfPresent(String.self, forKey: .skillName))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .skillNameSnake))
+        summary = decodedSummary
+        resultPreview = (try? c.decodeIfPresent(String.self, forKey: .resultPreview))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .resultPreviewSnake))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .detail))
+        taskId = decodedTaskId
+        commentary = try? c.decodeIfPresent(Bool.self, forKey: .commentary)
+        progress = try? c.decodeIfPresent(Bool.self, forKey: .progress)
+        questions = try? c.decodeIfPresent([StepQuestion].self, forKey: .questions)
+
+        if let explicitId = try? c.decodeIfPresent(String.self, forKey: .id),
+           !explicitId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            id = explicitId
+        } else if let toolUseId = decodedToolUseId, !toolUseId.isEmpty {
+            id = toolUseId
+        } else if let taskId = decodedTaskId, !taskId.isEmpty {
+            id = taskId
+        } else {
+            // Use bitPattern so extreme TimeInterval values never trap on Int(...) conversion.
+            let fingerprint = [
+                decodedKind.rawValue,
+                String(decodedAt.bitPattern),
+                decodedToolName ?? "",
+                decodedTitle ?? "",
+                decodedSummary ?? "",
+                String((decodedText ?? "").prefix(96))
+            ].joined(separator: "|")
+            id = "step-\(Self.stableHashHex(fingerprint))"
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(id, forKey: .id)
-        try container.encode(kind, forKey: .kind)
-        try container.encode(at, forKey: .at)
-        try container.encodeIfPresent(endedAt, forKey: .endedAt)
-        try container.encode(status, forKey: .status)
-        try container.encodeIfPresent(text, forKey: .text)
-        try container.encodeIfPresent(title, forKey: .title)
-        try container.encodeIfPresent(durationMs, forKey: .durationMs)
-        try container.encodeIfPresent(toolUseId, forKey: .toolUseId)
-        try container.encodeIfPresent(toolName, forKey: .toolName)
-        try container.encodeIfPresent(skillName, forKey: .skillName)
-        try container.encodeIfPresent(summary, forKey: .summary)
-        try container.encodeIfPresent(resultPreview, forKey: .resultPreview)
-        try container.encodeIfPresent(taskId, forKey: .taskId)
-        try container.encodeIfPresent(commentary, forKey: .commentary)
-        try container.encodeIfPresent(progress, forKey: .progress)
-        try container.encodeIfPresent(questions, forKey: .questions)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(at, forKey: .at)
+        try c.encodeIfPresent(endedAt, forKey: .endedAt)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(durationMs, forKey: .durationMs)
+        try c.encodeIfPresent(toolUseId, forKey: .toolUseId)
+        try c.encodeIfPresent(toolInput, forKey: .toolInput)
+        try c.encodeIfPresent(toolName, forKey: .toolName)
+        try c.encodeIfPresent(skillName, forKey: .skillName)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(resultPreview, forKey: .resultPreview)
+        try c.encodeIfPresent(taskId, forKey: .taskId)
+        try c.encodeIfPresent(commentary, forKey: .commentary)
+        try c.encodeIfPresent(progress, forKey: .progress)
+        try c.encodeIfPresent(questions, forKey: .questions)
+    }
+
+    private static func stableHashHex(_ input: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return String(hash, radix: 16, uppercase: false)
     }
 }
 

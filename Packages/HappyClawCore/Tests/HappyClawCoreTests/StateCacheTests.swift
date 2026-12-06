@@ -23,6 +23,67 @@ struct StateCacheTests {
         #expect(HCStateCache.load("workspaces", as: Sample.self, in: dir) == nil)
     }
 
+    @Test("HCStateCache saveIfChanged encodes asynchronously and remove evicts a single key")
+    func stateCacheAsyncSaveAndRemove() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hc-state-cache-async-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct Sample: Codable, Equatable, Sendable {
+            let names: [String]
+        }
+
+        let first = Sample(names: ["Alpha"])
+        let second = Sample(names: ["Beta"])
+        HCStateCache.saveIfChanged("session_a", value: first, in: dir)
+        HCStateCache.saveIfChanged("session_b", value: second, in: dir)
+        HCStateCache.flush()
+
+        #expect(HCStateCache.load("session_a", as: Sample.self, in: dir) == first)
+        #expect(HCStateCache.load("session_b", as: Sample.self, in: dir) == second)
+
+        HCStateCache.remove("session_a", in: dir)
+        HCStateCache.flush()
+
+        #expect(HCStateCache.load("session_a", as: Sample.self, in: dir) == nil)
+        #expect(HCStateCache.load("session_b", as: Sample.self, in: dir) == second)
+    }
+
+    @Test("HCStateCache loadAsync reads saved snapshots and clearAll prevents queued write resurrection")
+    func stateCacheLoadAsyncAndClearAllGenerationGuard() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hc-state-cache-clear-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct Sample: Codable, Equatable, Sendable {
+            let names: [String]
+        }
+
+        let payload = Sample(names: Array(repeating: "secret-chat-history", count: 200))
+        HCStateCache.saveIfChanged("messages", value: payload, in: dir)
+        let loaded = await HCStateCache.loadAsync("messages", as: Sample.self, in: dir)
+        #expect(loaded == payload)
+
+        // Enqueue multiple async writes and removes and immediately clearAll (sign-out):
+        // queued operations from before clearAll MUST NOT resurrect or erase post-clearAll data.
+        for index in 0 ..< 16 {
+            HCStateCache.saveIfChanged("queued_\(index)", value: Sample(names: ["leaked-\(index)"]), in: dir)
+        }
+        HCStateCache.remove("messages", in: dir)
+        HCStateCache.clearAll(in: dir)
+        HCStateCache.flush()
+
+        for index in 0 ..< 16 {
+            #expect(await HCStateCache.loadAsync("queued_\(index)", as: Sample.self, in: dir) == nil)
+        }
+        #expect(await HCStateCache.loadAsync("messages", as: Sample.self, in: dir) == nil)
+
+        // Subsequent writes after clearAll belong to the new generation and persist normally.
+        let fresh = Sample(names: ["new-account"])
+        HCStateCache.saveIfChanged("messages", value: fresh, in: dir)
+        #expect(await HCStateCache.loadAsync("messages", as: Sample.self, in: dir) == fresh)
+    }
+
     @Test("HCCoalescedRefresh deduplicates concurrent refreshes and respects TTL")
     @MainActor
     func coalescedRefreshDeduplicatesAndRespectsTTL() async {
@@ -105,5 +166,54 @@ struct CancelledRefreshTests {
         await coalescer.run(key: "cancelled") { reran = true; return true }
         #expect(reran)
         #expect(coalescer.isFresh("cancelled", ttl: 30))
+    }
+}
+
+@Suite("Chat scroll session switch policy")
+struct ChatScrollSessionSwitchTests {
+    @Test func initialEmptyToPopulatedSnapsWithoutAnimation() {
+        #expect(
+            HCChatScrollPolicy.resolveBottomScroll(
+                hasMessages: false,
+                hasSettledInitialScroll: false,
+                previousTailId: nil,
+                newTailId: nil
+            ) == .ignore
+        )
+        #expect(
+            HCChatScrollPolicy.resolveBottomScroll(
+                hasMessages: true,
+                hasSettledInitialScroll: false,
+                previousTailId: nil,
+                newTailId: "m-50"
+            ) == .settleWithoutAnimation
+        )
+        #expect(
+            HCChatScrollPolicy.resolveBottomScroll(
+                hasMessages: true,
+                hasSettledInitialScroll: false,
+                previousTailId: "m-49",
+                newTailId: "m-50"
+            ) == .settleWithoutAnimation
+        )
+        #expect(
+            HCChatScrollPolicy.resolveBottomScroll(
+                hasMessages: true,
+                hasSettledInitialScroll: true,
+                previousTailId: nil,
+                newTailId: "m-1"
+            ) == .settleWithoutAnimation
+        )
+    }
+
+    @Test func subsequentMessageInSettledSessionAnimates() {
+        #expect(
+            HCChatScrollPolicy.resolveBottomScroll(
+                hasMessages: true,
+                hasSettledInitialScroll: true,
+                previousTailId: "m-49",
+                newTailId: "m-50"
+            ) == .animateToBottom
+        )
     }
 }

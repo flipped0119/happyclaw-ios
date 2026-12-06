@@ -1163,4 +1163,315 @@ struct HappyClawAPIClientTests {
         try await store.deleteModel(modelId: "verified-model")
         #expect(await store.isInstalled(modelId: "verified-model", requiredFiles: ["model.int8.onnx"]) == false)
     }
+
+    @Test("defaultSession raises per-host connection cap and disables HTTP pipelining")
+    func defaultSessionConfigurationDisablesPipeliningAndRaisesConnectionCap() {
+        let config = HappyClawAPIClient.defaultSession.configuration
+        #expect(config.httpMaximumConnectionsPerHost >= 12)
+        #expect(config.httpShouldUsePipelining == false)
+    }
+
+    @Test("fetchSessionHydration memoizes route-level 404/405/501 but not resource-level 404")
+    func fetchSessionHydrationMemoizesRouteUnavailableOnly() async throws {
+        defer { MockURLProtocol.handler = nil }
+        let lock = NSLock()
+        nonisolated(unsafe) var requestCount = 0
+
+        // 1. Resource-level 404 ("Session not found") MUST NOT disable hydration for future calls.
+        let resourceClient = HappyClawAPIClient(
+            baseURL: URL(string: "https://claw.example.com")!,
+            sessionToken: "tok",
+            session: makeSession()
+        )
+        MockURLProtocol.handler = { req in
+            lock.withLock { requestCount += 1 }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"Session not found","code":"SESSION_NOT_FOUND"}"#.utf8))
+        }
+        do {
+            _ = try await resourceClient.fetchSessionHydration(workspaceJid: "web:main", sessionId: "missing")
+            Issue.record("Expected HTTP 404")
+        } catch let err as HappyClawAPIError {
+            if case let .serverError(status, _, _) = err {
+                #expect(status == 404)
+            } else {
+                Issue.record("Unexpected error: \(err)")
+            }
+        }
+        #expect(await resourceClient.isSessionHydrationUnsupported() == false)
+        #expect(lock.withLock { requestCount } == 1)
+
+        // 2. Route-level 404 ("Cannot GET /api/groups/.../hydrate") memoizes unsupported and short-circuits.
+        let routeClient = HappyClawAPIClient(
+            baseURL: URL(string: "https://claw.example.com")!,
+            sessionToken: "tok",
+            session: makeSession()
+        )
+        lock.withLock { requestCount = 0 }
+        MockURLProtocol.handler = { req in
+            lock.withLock { requestCount += 1 }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"error":"Cannot GET /api/groups/web:main/hydrate"}"#.utf8))
+        }
+        for _ in 0 ..< 2 {
+            do {
+                _ = try await routeClient.fetchSessionHydration(workspaceJid: "web:main", sessionId: "s1")
+                Issue.record("Expected unsupported error")
+            } catch let err as HappyClawAPIError {
+                if case let .serverError(status, _, _) = err {
+                    #expect(status == 404)
+                } else {
+                    Issue.record("Unexpected error: \(err)")
+                }
+            }
+        }
+        #expect(await routeClient.isSessionHydrationUnsupported() == true)
+        #expect(lock.withLock { requestCount } == 1)
+    }
+
+    @Test("fetchSessionHydration memoizes 403 per workspace without disabling hydrate for owned workspaces")
+    func fetchSessionHydrationMemoizesForbiddenPerWorkspaceOnly() async throws {
+        defer { MockURLProtocol.handler = nil }
+        let lock = NSLock()
+        nonisolated(unsafe) var requestedPaths: [String] = []
+
+        MockURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            lock.withLock { requestedPaths.append(path) }
+            if path.contains("web%3Aguest") || path.contains("web:guest") {
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                return (resp, Data(#"{"error":"Forbidden"}"#.utf8))
+            }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(#"{"messages":[],"hasMore":false,"followUps":[]}"#.utf8))
+        }
+
+        let client = HappyClawAPIClient(
+            baseURL: URL(string: "https://claw.example.com")!,
+            sessionToken: "tok",
+            session: makeSession()
+        )
+
+        // First call for guest workspace hits server and gets 403 -> memoized for that workspace only.
+        do {
+            _ = try await client.fetchSessionHydration(workspaceJid: "web:guest", sessionId: "s1")
+            Issue.record("Expected HTTP 403")
+        } catch let HappyClawAPIError.serverError(status, _, _) {
+            #expect(status == 403)
+        }
+        #expect(await client.isSessionHydrationUnsupported() == false)
+        #expect(await client.isSessionHydrationUnsupported(workspaceJid: "web:guest") == true)
+        #expect(await client.isSessionHydrationUnsupported(workspaceJid: "web:owned") == false)
+
+        // Second call for guest workspace short-circuits locally without another network RTT.
+        do {
+            _ = try await client.fetchSessionHydration(workspaceJid: "web:guest", sessionId: "s2")
+            Issue.record("Expected cached HTTP 403")
+        } catch let HappyClawAPIError.serverError(status, _, code) {
+            #expect(status == 403)
+            #expect(code == "HYDRATE_FORBIDDEN")
+        }
+
+        // Owned workspace still succeeds via single-RTT /hydrate.
+        let ownedPayload = try await client.fetchSessionHydration(workspaceJid: "web:owned", sessionId: "s1")
+        #expect(ownedPayload.messages.isEmpty)
+        #expect(lock.withLock { requestedPaths.count } == 2)
+
+        // Changing session token clears per-workspace 403 memoization.
+        await client.setSessionToken("tok-new")
+        #expect(await client.isSessionHydrationUnsupported(workspaceJid: "web:guest") == false)
+    }
+
+    @Test("fetchWorkspaces decodes workspace ownership and modify permissions")
+    func fetchGroupsDecodesWorkspaceOwnershipMetadata() async throws {
+        defer { MockURLProtocol.handler = nil }
+        MockURLProtocol.handler = { req in
+            let body = """
+            {
+              "groups": {
+                "web:owned": {
+                  "name": "My Workspace",
+                  "folder": "owned",
+                  "can_modify": true,
+                  "is_owner": true,
+                  "owner_id": "u-owner"
+                },
+                "web:shared": {
+                  "name": "Shared Workspace",
+                  "folder": "shared",
+                  "canModify": false,
+                  "isOwner": false,
+                  "ownerId": "u-other"
+                }
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let client = HappyClawAPIClient(
+            baseURL: URL(string: "https://claw.example.com")!,
+            sessionToken: "tok",
+            session: makeSession()
+        )
+        let groups = try await client.fetchWorkspaces()
+        let owned = try #require(groups.first(where: { $0.jid == "web:owned" }))
+        let shared = try #require(groups.first(where: { $0.jid == "web:shared" }))
+        #expect(owned.canModify == true)
+        #expect(owned.isOwner == true)
+        #expect(owned.ownerId == "u-owner")
+        #expect(shared.canModify == false)
+        #expect(shared.isOwner == false)
+        #expect(shared.ownerId == "u-other")
+    }
+
+    @Test("fetchTurnTrace decodes nested wrapper, snake_case, Double durations, reasoning alias, and skips corrupt steps")
+    func fetchTurnTraceResilientDecodingAndNestedWrapper() async throws {
+        defer { MockURLProtocol.handler = nil }
+        MockURLProtocol.handler = { req in
+            let body = """
+            {
+              "trace": {
+                "reasoning": "**先检查日志**\\n定位慢查询",
+                "thinking_duration_ms": 1450.7,
+                "steps": [
+                  {
+                    "kind": "reasoning",
+                    "at": 100.5,
+                    "status": "completed",
+                    "text": "分析中",
+                    "duration_ms": 420.2
+                  },
+                  "corrupt-non-object-step",
+                  {
+                    "kind": "tool_call",
+                    "tool_name": "Grep",
+                    "tool_input": { "pattern": "hydrate", "limit": 5 },
+                    "status": "unknown_future_status"
+                  }
+                ],
+                "trace": [
+                  { "kind": "thinking", "text": "trace record" },
+                  12345
+                ]
+              }
+            }
+            """
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data(body.utf8))
+        }
+
+        let client = HappyClawAPIClient(
+            baseURL: URL(string: "https://claw.example.com")!,
+            sessionToken: "tok",
+            session: makeSession()
+        )
+        let trace = try await client.fetchTurnTrace(chatJid: "web:main#agent:s1", turnId: "turn-fallback-9")
+        #expect(trace.turnId == "turn-fallback-9")
+        #expect(trace.thinking?.contains("先检查日志") == true)
+        #expect(trace.thinkingDurationMs == 1450)
+        #expect(trace.steps?.count == 2)
+        #expect(trace.steps?[0].kind == .thinking)
+        #expect(trace.steps?[0].status == .done)
+        #expect(trace.steps?[0].durationMs == 420)
+        #expect(trace.steps?[1].kind == .tool)
+        #expect(trace.steps?[1].toolName == "Grep")
+        #expect(trace.steps?[1].toolInput?.contains("hydrate") == true)
+        #expect(trace.steps?[1].status == .unknown)
+        #expect(trace.trace?.count == 1)
+        #expect(trace.trace?.first?.kind == "thinking")
+    }
+
+    @Test("createWorkspace decodes ownership and modify permission metadata in snake_case and camelCase")
+    func createWorkspaceDecodesOwnershipAndModifyPermissions() async throws {
+        defer { MockURLProtocol.handler = nil }
+        let lock = NSLock()
+        nonisolated(unsafe) var callIndex = 0
+
+        MockURLProtocol.handler = { req in
+            let current = lock.withLock { callIndex += 1; return callIndex }
+            let body: String
+            if current == 1 {
+                body = """
+                {
+                  "success": true,
+                  "jid": "web:new-snake",
+                  "group": {
+                    "name": "Snake WS",
+                    "folder": "snake-ws",
+                    "can_modify": true,
+                    "is_owner": true,
+                    "owner_id": "u-creator"
+                  }
+                }
+                """
+            } else {
+                body = """
+                {
+                  "success": true,
+                  "jid": "web:new-camel",
+                  "group": {
+                    "name": "Camel WS",
+                    "folder": "camel-ws",
+                    "canModify": false,
+                    "isOwner": false,
+                    "ownerId": "u-other"
+                  }
+                }
+                """
+            }
+            return self.jsonResponse(url: req.url!, status: 201, body: body)
+        }
+
+        let client = HappyClawAPIClient(
+            baseURL: URL(string: "https://claw.example.com")!,
+            sessionToken: "tok",
+            session: makeSession()
+        )
+        let snake = try await client.createWorkspace(name: "Snake WS")
+        #expect(snake.jid == "web:new-snake")
+        #expect(snake.canModify == true)
+        #expect(snake.isOwner == true)
+        #expect(snake.ownerId == "u-creator")
+
+        let camel = try await client.createWorkspace(name: "Camel WS")
+        #expect(camel.jid == "web:new-camel")
+        #expect(camel.canModify == false)
+        #expect(camel.isOwner == false)
+        #expect(camel.ownerId == "u-other")
+    }
+
+    @Test("TurnTraceData decodes data wrapper and camelCase field aliases")
+    func turnTraceDataDecodesDataWrapperAndCamelCaseAliases() throws {
+        let json = """
+        {
+          "data": {
+            "turnId": "turn-camel-1",
+            "reasoning": "camelCase reasoning text",
+            "thinkingDurationMs": 825.9,
+            "stepsDropped": 3,
+            "createdAt": "2026-12-06T12:00:00Z",
+            "steps": [
+              {
+                "kind": "thought",
+                "status": "completed",
+                "text": "step text",
+                "durationMs": 320.4
+              }
+            ]
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(TurnTraceData.self, from: Data(json.utf8))
+        #expect(decoded.turnId == "turn-camel-1")
+        #expect(decoded.thinking == "camelCase reasoning text")
+        #expect(decoded.thinkingDurationMs == 825)
+        #expect(decoded.stepsDropped == 3)
+        #expect(decoded.createdAt == "2026-12-06T12:00:00Z")
+        #expect(decoded.steps?.count == 1)
+        #expect(decoded.steps?.first?.kind == .thinking)
+        #expect(decoded.steps?.first?.status == .done)
+        #expect(decoded.steps?.first?.durationMs == 320)
+    }
 }

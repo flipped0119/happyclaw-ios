@@ -22,11 +22,13 @@ public struct HCStatusBadge: View {
     let text: String
     let tone: HCStatusTone
     let showDot: Bool
+    let maxLines: Int
 
-    public init(_ text: String, tone: HCStatusTone = .neutral, showDot: Bool = false) {
+    public init(_ text: String, tone: HCStatusTone = .neutral, showDot: Bool = false, maxLines: Int = 1) {
         self.text = text
         self.tone = tone
         self.showDot = showDot
+        self.maxLines = max(1, maxLines)
     }
 
     private var tintColor: Color {
@@ -40,7 +42,8 @@ public struct HCStatusBadge: View {
     }
 
     public var body: some View {
-        HStack(spacing: 5) {
+        let allowsWrapping = maxLines > 1
+        HStack(alignment: allowsWrapping ? .firstTextBaseline : .center, spacing: 5) {
             if showDot {
                 Circle()
                     .fill(tintColor)
@@ -48,15 +51,22 @@ public struct HCStatusBadge: View {
             }
             Text(text)
                 .font(.caption.weight(.medium))
-                .lineLimit(1)
+                .lineLimit(maxLines)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: !allowsWrapping, vertical: allowsWrapping)
         .foregroundStyle(tintColor)
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(
-            Capsule().fill(tintColor.opacity(palette.isDark ? 0.18 : 0.11))
-        )
+        .background {
+            if allowsWrapping {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(tintColor.opacity(palette.isDark ? 0.18 : 0.11))
+            } else {
+                Capsule().fill(tintColor.opacity(palette.isDark ? 0.18 : 0.11))
+            }
+        }
     }
 }
 
