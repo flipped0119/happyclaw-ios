@@ -510,6 +510,27 @@ struct HappyClawAPIClientTests {
         #expect(recorded[0] == recorded[1])
     }
 
+    @Test("isRetryableSendError classifies weak-network errors vs permanent business errors")
+    func retryableSendErrorClassification() {
+        #expect(HappyClawAPIClient.isRetryableSendError(URLError(.timedOut)))
+        #expect(HappyClawAPIClient.isRetryableSendError(URLError(.networkConnectionLost)))
+        #expect(HappyClawAPIClient.isRetryableSendError(URLError(.notConnectedToInternet)))
+        #expect(HappyClawAPIClient.isRetryableSendError(URLError(.cannotFindHost)))
+        #expect(HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 408, message: "timeout", code: nil)))
+        #expect(HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 429, message: "rate limit", code: nil)))
+        #expect(HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 502, message: "bad gateway", code: nil)))
+        #expect(HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 503, message: "unavailable", code: nil)))
+        #expect(HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 504, message: "gateway timeout", code: nil)))
+
+        #expect(!HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 400, message: "bad request", code: nil)))
+        #expect(!HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 403, message: "forbidden", code: nil)))
+        #expect(!HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 404, message: "not found", code: nil)))
+        #expect(!HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 409, message: "conflict", code: nil)))
+        #expect(!HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.serverError(status: 500, message: "internal", code: nil)))
+        #expect(!HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.unauthorized))
+        #expect(!HappyClawAPIClient.isRetryableSendError(HappyClawAPIError.decodingError("bad json")))
+    }
+
     @Test("Workspace and session pin endpoints map to PATCH /groups/:jid and PATCH /sessions/:id and sort pinned first")
     func workspaceAndSessionPinEndpoints() async throws {
         let baseURL = URL(string: "https://claw.example.com")!

@@ -61,6 +61,13 @@ extension AppStore {
                 }
             }
         }
+        schedulePendingOutboxDrain(resetRetryBudget: true)
+    }
+
+    public func handleNetworkPathRestored() async {
+        await handleAppDidBecomeActive()
+        schedulePendingOutboxDrain(resetRetryBudget: true)
+        for task in sharedData.outboxDrainTasks.values { await task.value }
     }
 
     public func reconnectChat() async {

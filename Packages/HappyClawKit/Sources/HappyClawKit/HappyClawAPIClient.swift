@@ -399,7 +399,8 @@ public actor HappyClawAPIClient {
         content: String,
         attachments: [OutgoingImageAttachment] = [],
         followUpBehavior: FollowUpMode = .queue,
-        clientMessageId: String? = nil
+        clientMessageId: String? = nil,
+        retryTransientErrors: Bool = true
     ) async throws -> MessageCreateResponse {
         struct SendBody: Encodable {
             let chatJid: String
@@ -424,7 +425,7 @@ public actor HappyClawAPIClient {
                 path: "/api/messages",
                 body: body
             )
-        } catch let err as URLError where Self.isTransientNetworkError(err) {
+        } catch let err as URLError where retryTransientErrors && Self.isTransientNetworkError(err) {
             // Safe to retry once because HappyClaw deduplicates by `clientMessageId`.
             try? await Task.sleep(nanoseconds: 450_000_000)
             return try await request(
@@ -1005,11 +1006,36 @@ public actor HappyClawAPIClient {
 
     private static func isTransientNetworkError(_ error: URLError) -> Bool {
         switch error.code {
-        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed:
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost, .dnsLookupFailed, .cannotFindHost:
             return true
         default:
             return false
         }
+    }
+
+    /// Errors where the request may have failed in transit or hit a temporary gateway outage,
+    /// making an idempotent `clientMessageId` replay safe and useful.
+    public static func isRetryableSendError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut,
+                 .networkConnectionLost,
+                 .cannotConnectToHost,
+                 .cannotFindHost,
+                 .dnsLookupFailed,
+                 .notConnectedToInternet,
+                 .internationalRoamingOff,
+                 .dataNotAllowed,
+                 .callIsActive:
+                return true
+            default:
+                return false
+            }
+        }
+        if case let HappyClawAPIError.serverError(status, _, _) = error {
+            return status == 408 || status == 429 || status == 502 || status == 503 || status == 504
+        }
+        return false
     }
 
     static func originHeader(for baseURL: URL) -> String? {

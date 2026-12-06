@@ -40,6 +40,7 @@ extension AppStore {
         isSwitchingSessionDraft = true
         selectedWorkspaceJid = nil; selectedSessionId = nil
         composerText = ""; composerAttachments = []; attachmentsBySessionKey = [:]
+        replyingToMessageBySessionKey = [:]
         isSwitchingSessionDraft = false
         inspectorPresented = false; platformPath = []; selectedPlatformDestination = .appearance; chatError = nil
         cloudSyncedCrashSummary = nil
@@ -47,7 +48,7 @@ extension AppStore {
         newSessionWorkspaceJid = nil; profileBindingWorkspaceJid = nil
         deferredSessionCreationWorkspaceJid = nil; commandPalettePresented = false
         loadingMessageKeys = []; loadedPlatformCounts = []; loadedMemoryWorkspaceJid = nil; unavailableMemoryWorkspaceJid = nil
-        isSending = false; isCreatingSession = false; isLoadingSessions = false
+        isCreatingSession = false; isLoadingSessions = false
         isLoadingFiles = false; isUploadingFile = false; isLoadingModelSelection = false
         isLoadingOlderMessages = false; isRefreshingDomain = false; domainErrors = [:]
         isLoadingAgents = false; isLoadingAutomations = false
