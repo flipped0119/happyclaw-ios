@@ -2959,4 +2959,506 @@ extension AppStoreTests {
         await store.signOut()
         #expect(store.stoppingSessionKeys.isEmpty)
     }
+
+    @Test("run_finished with empty partialText retries and recovers delayed persisted assistant reply + drains queued follow-ups (Issue #32)")
+    func runFinishedWithEmptyPartialTextRecoversDelayedPersistedReply() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer {
+            AppStoreMockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var messageFetchCount = 0
+        nonisolated(unsafe) var followUpFetchCount = 0
+
+        AppStoreMockURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/auth/login" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"success":true,"session_token":"tok.sig","user":{"id":"u1","username":"alice","role":"admin","status":"active"}}"#
+                )
+            }
+            if path == "/api/groups" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"groups":{"web:main":{"name":"Home","folder":"main","is_my_home":true}}}"#
+                )
+            }
+            if path == "/api/groups/web:main/agents" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"agents":[{"id":"s1","name":"主对话","status":"idle"}]}"#
+                )
+            }
+            if path == "/api/groups/web:main/messages" {
+                let count = lock.withLock { () -> Int in
+                    messageFetchCount += 1
+                    return messageFetchCount
+                }
+                // Initial hydration (1) + immediate 0ms post-completion fetch (2) happen before SQLite commit.
+                // Retry pass (3) sees the committed reply!
+                if count >= 3 {
+                    return makeJSONResponse(
+                        url: req.url!,
+                        body: """
+                        {
+                          "messages": [
+                            { "id": "u-1", "chat_jid": "web:main#agent:s1", "sender": "u", "sender_name": "Alice", "content": "帮我查一下", "timestamp": "2026-12-06T01:00:00Z", "is_from_me": false },
+                            { "id": "a-delayed-1", "chat_jid": "web:main#agent:s1", "sender": "a", "sender_name": "HappyClaw", "content": "查询完成，这是最终结论。", "timestamp": "2026-12-06T01:00:05Z", "is_from_me": true, "source_kind": "sdk_final" }
+                          ],
+                          "hasMore": false
+                        }
+                        """
+                    )
+                }
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: """
+                    {
+                      "messages": [
+                        { "id": "u-1", "chat_jid": "web:main#agent:s1", "sender": "u", "sender_name": "Alice", "content": "帮我查一下", "timestamp": "2026-12-06T01:00:00Z", "is_from_me": false }
+                      ],
+                      "hasMore": false
+                    }
+                    """
+                )
+            }
+            if path == "/api/follow-ups" {
+                let count = lock.withLock { () -> Int in
+                    followUpFetchCount += 1
+                    return followUpFetchCount
+                }
+                // Initial hydration (1) + immediate 0ms post-completion fetch (2) still see the queued item;
+                // retry pass (3) observes the drained queue.
+                if count >= 3 {
+                    return makeJSONResponse(url: req.url!, body: #"{"items":[]}"#)
+                }
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"items":[{"id":"fu-stuck","chat_jid":"web:main#agent:s1","sender":"u","sender_name":"Alice","content":"排队追问","timestamp":"2026-12-06T01:00:02Z","delivery_status":"queued"}]}"#
+                )
+            }
+            return makeJSONResponse(url: req.url!, body: "{}")
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeMockSession(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.completionSyncDelays = [.milliseconds(30), .milliseconds(60)]
+        await store.signIn(serverURL: "https://claw.example.com", username: "alice", password: "Password123!")
+        let key = try #require(store.activeSessionKey)
+
+        // Simulate a run that executed tools with NO streamed text_delta, then emitted run_finished
+        // before the DB write committed and without a WS new_message.
+        store.handleSocketEvent(.runStarted(chatJid: key, runId: "run-silent-1"))
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "tool_use_start", toolUseId: "t1", toolName: "Bash")))
+        store.handleSocketEvent(.runFinished(chatJid: key, runId: "run-silent-1"))
+
+        await waitUntil(timeoutMs: 2_000) {
+            store.messagesBySessionKey[key]?.contains(where: { $0.id == "a-delayed-1" }) == true
+                && (store.followUpsBySessionKey[key]?.isEmpty ?? true)
+        }
+        #expect(store.messagesBySessionKey[key]?.last?.id == "a-delayed-1")
+        #expect(store.messagesBySessionKey[key]?.last?.content == "查询完成，这是最终结论。")
+        #expect(store.followUpsBySessionKey[key]?.isEmpty == true)
+    }
+
+    @Test("Back-to-back queued run preserves previous run text and activeRunSnapshot idle transition syncs missed reply (Issue #32)")
+    func backToBackQueuedRunAndActiveRunSnapshotRecovery() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer {
+            AppStoreMockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var persistedReplies: [[String: Any]] = [
+            ["id": "u-1", "chat_jid": "web:main#agent:s1", "sender": "u", "sender_name": "Alice", "content": "第一问", "timestamp": "2026-12-06T01:00:00Z", "is_from_me": false],
+        ]
+
+        AppStoreMockURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/auth/login" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"success":true,"session_token":"tok.sig","user":{"id":"u1","username":"alice","role":"admin","status":"active"}}"#
+                )
+            }
+            if path == "/api/groups" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"groups":{"web:main":{"name":"Home","folder":"main","is_my_home":true}}}"#
+                )
+            }
+            if path == "/api/groups/web:main/agents" {
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"agents":[{"id":"s1","name":"主对话","status":"idle"}]}"#
+                )
+            }
+            if path == "/api/groups/web:main/messages" {
+                let items = lock.withLock { persistedReplies }
+                let data = (try? JSONSerialization.data(withJSONObject: ["messages": items, "hasMore": false])) ?? Data("{}".utf8)
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, data)
+            }
+            if path == "/api/follow-ups" {
+                return makeJSONResponse(url: req.url!, body: #"{"items":[]}"#)
+            }
+            return makeJSONResponse(url: req.url!, body: "{}")
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeMockSession(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.completionSyncDelays = [.milliseconds(20)]
+        await store.signIn(serverURL: "https://claw.example.com", username: "alice", password: "Password123!")
+        let key = try #require(store.activeSessionKey)
+
+        // 1. Run 1 streams text, then Run 2 starts BEFORE run_finished(run-1) arrives.
+        store.handleSocketEvent(.runStarted(chatJid: key, runId: "run-1"))
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "text_delta", text: "第一轮回复正文", runId: "run-1")))
+        store.handleSocketEvent(.runStarted(chatJid: key, runId: "run-2"))
+
+        #expect(store.activeRunIdBySessionKey[key] == "run-2")
+        #expect(store.reducerBySessionKey[key]?.isStreaming == true)
+        #expect(store.messagesBySessionKey[key]?.contains(where: { $0.isFromMe && $0.content == "第一轮回复正文" }) == true)
+
+        // Persist Run 1 in backend, then deliver stale run_finished(run-1): must reconcile Run 1 without stopping Run 2!
+        lock.withLock {
+            persistedReplies.append([
+                "id": "db-run-1",
+                "chat_jid": key,
+                "sender": "assistant",
+                "sender_name": "HappyClaw",
+                "content": "第一轮回复正文（服务端已落库）",
+                "timestamp": "2026-12-06T01:00:05Z",
+                "is_from_me": true,
+                "turn_id": "input-run-1",
+                "source_kind": "sdk_final",
+            ])
+        }
+        store.handleSocketEvent(.runFinished(chatJid: key, runId: "run-1"))
+        #expect(store.activeRunIdBySessionKey[key] == "run-2")
+        #expect(store.reducerBySessionKey[key]?.isStreaming == true)
+
+        await waitUntil(timeoutMs: 2_000) {
+            store.messagesBySessionKey[key]?.contains(where: { $0.id == "db-run-1" }) == true
+        }
+        let assistantAfterRun1 = (store.messagesBySessionKey[key] ?? []).filter(\.isFromMe)
+        #expect(assistantAfterRun1.count == 1)
+        #expect(assistantAfterRun1.first?.id == "db-run-1")
+
+        // 2. Run 2 finishes while WS is disconnected; reconnect activeRunSnapshot shows session is idle.
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "text_delta", text: "第二轮流式输出", runId: "run-2")))
+        lock.withLock {
+            persistedReplies.append([
+                "id": "db-run-2",
+                "chat_jid": key,
+                "sender": "assistant",
+                "sender_name": "HappyClaw",
+                "content": "第二轮最终回复",
+                "timestamp": "2026-12-06T01:00:20Z",
+                "is_from_me": true,
+                "turn_id": "input-run-2",
+                "source_kind": "proactive_sdk_fallback",
+            ])
+        }
+        store.handleSocketEvent(.activeRunSnapshot(runs: [], queuedChatJids: []))
+        #expect(store.reducerBySessionKey[key]?.isStreaming == false)
+        #expect(store.messagesBySessionKey[key]?.contains(where: { $0.content == "第二轮流式输出" }) == true)
+        await waitUntil(timeoutMs: 2_000) {
+            store.messagesBySessionKey[key]?.contains(where: { $0.id == "db-run-2" }) == true
+        }
+        let finalAssistantIds = (store.messagesBySessionKey[key] ?? []).filter(\.isFromMe).map(\.id)
+        #expect(finalAssistantIds == ["db-run-1", "db-run-2"])
+    }
+
+    @Test("Terminal sourceKinds, cross-session synthetic isolation, and timestamp-tie WS message preservation (Issue #32)")
+    func terminalSourceKindsAndMergeIsolation() throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+
+        for kind in [nil, "", "sdk_final", "proactive_sdk_fallback", "interrupt_partial", "overflow_partial", "compact_partial", "scheduled_task_result", "legacy"] {
+            #expect(AppStore.isTerminalAssistantSourceKind(kind) == true)
+        }
+        for nonTerminal in ["proactive_progress", "sdk_send_message", "input_rejection_warning", "provider_fallback_notice"] {
+            #expect(AppStore.isTerminalAssistantSourceKind(nonTerminal) == false)
+        }
+
+        let keyA = "web:ws#agent:a"
+        let keyB = "web:ws#agent:b"
+        store.handleSocketEvent(.runStarted(chatJid: keyA, runId: "run-a"))
+        store.handleSocketEvent(.streamEvent(chatJid: keyA, payload: StreamEventPayload(eventType: "text_delta", text: "草稿")))
+        store.handleSocketEvent(.newMessage(chatJid: keyA, message: ChatMessage(
+            id: "notice-1", chatJid: keyA, sender: "assistant", senderName: "HappyClaw",
+            content: "中间通知", timestamp: "2026-12-06T01:00:01Z", isFromMe: true, sourceKind: "sdk_send_message"
+        )))
+        #expect(store.reducerBySessionKey[keyA]?.isStreaming == true)
+
+        store.handleSocketEvent(.runFinished(chatJid: keyA, runId: "run-a"))
+        let syntheticA = try #require(store.syntheticReplyIdBySessionKey[keyA])
+        let msgB = ChatMessage(
+            id: "b-1", chatJid: keyB, sender: "assistant", senderName: "HappyClaw",
+            content: "会话 B 回复", timestamp: "2026-12-06T01:00:02Z", isFromMe: true
+        )
+        _ = store.mergeMessageLists(fresh: [msgB], existing: [msgB], sessionKey: keyB)
+        #expect(store.syntheticReplyIdBySessionKey[keyA] == syntheticA)
+
+        let restTail = ChatMessage(
+            id: "u-tie", chatJid: keyB, sender: "u", senderName: "Alice",
+            content: "同秒消息", timestamp: "2026-12-06T01:05:00Z", isFromMe: false
+        )
+        let wsLiveTie = ChatMessage(
+            id: "a-tie-ws", chatJid: keyB, sender: "assistant", senderName: "HappyClaw",
+            content: "同秒即时到达的回复", timestamp: "2026-12-06T01:05:00Z", isFromMe: true, sourceKind: "overflow_partial"
+        )
+        store.messagesBySessionKey[keyB] = [restTail]
+        store.handleSocketEvent(.newMessage(chatJid: keyB, message: wsLiveTie))
+        let mergedTie = store.mergeMessageLists(
+            fresh: [restTail],
+            existing: store.messagesBySessionKey[keyB] ?? [],
+            sessionKey: keyB
+        )
+        #expect(mergedTie.contains(where: { $0.id == "a-tie-ws" }))
+    }
+
+    @Test("WS new_message cancels retry polling without aborting Pass 0 follow-ups and context-usage refresh (Issue #32)")
+    func wsNewMessageCancelsRetryLoopWithoutDroppingPass0FollowUpsAndContextUsage() async throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer {
+            MergeRaceURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let state = OSAllocatedUnfairLock(initialState: (messagesCalls: 0, followUpsInFlight: false, contextInFlight: false))
+        let releasePass0 = DispatchSemaphore(value: 0)
+
+        MergeRaceURLProtocol.handler = { req in
+            let path = req.url?.path ?? ""
+            if path == "/api/groups/web:main/messages" {
+                state.withLock { $0.messagesCalls += 1 }
+                return makeJSONResponse(
+                    url: req.url!,
+                    body: #"{"messages":[{"id":"u-1","chat_jid":"web:main#agent:s1","sender":"u","sender_name":"Alice","content":"测试","timestamp":"2026-12-06T01:00:00Z","is_from_me":false}],"hasMore":false}"#
+                )
+            }
+            if path == "/api/follow-ups" {
+                state.withLock { $0.followUpsInFlight = true }
+                _ = releasePass0.wait(timeout: .now() + 2)
+                return makeJSONResponse(url: req.url!, body: #"{"items":[]}"#)
+            }
+            if path.contains("/context-usage") {
+                state.withLock { $0.contextInFlight = true }
+                _ = releasePass0.wait(timeout: .now() + 2)
+                return makeJSONResponse(url: req.url!, body: #"{"usedTokens":4200,"maxTokens":200000,"percent":2.1}"#)
+            }
+            return makeJSONResponse(url: req.url!, body: "{}")
+        }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            urlSession: makeRaceSession(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+        store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok.sig", session: store.urlSession)
+        store.workspaces = [WorkspaceGroup(jid: "web:main", name: "Home", folder: "main", isHome: true)]
+        store.sessionsByWorkspace["web:main"] = [SessionInfo(id: "s1", name: "主对话", status: "running", createdAt: "2026-12-06T00:00:00Z")]
+        store.selectedWorkspaceJid = "web:main"
+        store.selectedSessionId = "s1"
+        store.completionSyncDelays = [.milliseconds(20), .milliseconds(40)]
+
+        let key = try #require(store.activeSessionKey)
+        store.followUpsBySessionKey[key] = [
+            QueuedFollowUp(id: "fu-1", chatJid: key, sender: "u", senderName: "Alice", content: "排队项", timestamp: "2026-12-06T01:00:01Z", deliveryStatus: "queued")
+        ]
+        store.handleSocketEvent(.runStarted(chatJid: key, runId: "run-race"))
+        store.handleSocketEvent(.runFinished(chatJid: key, runId: "run-race"))
+
+        // Wait until Pass 0 has actually dispatched /follow-ups and /context-usage.
+        await waitUntil(timeoutMs: 2_000) {
+            state.withLock { $0.followUpsInFlight && $0.contextInFlight }
+        }
+
+        // Terminal WS new_message arrives BEFORE Pass 0 finishes /follow-ups & /context-usage!
+        store.handleSocketEvent(.newMessage(chatJid: key, message: ChatMessage(
+            id: "a-ws-winner",
+            chatJid: key,
+            sender: "assistant",
+            senderName: "HappyClaw",
+            content: "WS 即时到达回复",
+            timestamp: "2026-12-06T01:00:05Z",
+            isFromMe: true,
+            sourceKind: "sdk_final"
+        )))
+
+        // Release both blocked Pass 0 responses.
+        releasePass0.signal()
+        releasePass0.signal()
+
+        await waitUntil(timeoutMs: 2_000) {
+            (store.followUpsBySessionKey[key]?.isEmpty ?? false)
+                && store.contextUsageBySessionKey[key]?.usedTokens == 4200
+        }
+        // Give any accidental retry loop a chance to fire — there must be none beyond Pass 0.
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(store.followUpsBySessionKey[key]?.isEmpty == true)
+        #expect(store.contextUsageBySessionKey[key]?.usedTokens == 4200)
+        #expect(state.withLock { $0.messagesCalls } == 1)
+    }
+
+    @Test("Fault-tolerant empty timestamp in fresh page never wipes paginated history and WS frame stamps missing chat_jid (Issue #32)")
+    func emptyTimestampInFreshPagePreservesPaginatedHistoryAndWSFrameStampsChatJid() throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+
+        let key = "web:ws#agent:s1"
+        let older1 = ChatMessage(id: "old-1", chatJid: key, sender: "u", senderName: "Alice", content: "历史1", timestamp: "2026-12-06T00:01:00Z", isFromMe: false)
+        let older2 = ChatMessage(id: "old-2", chatJid: key, sender: "a", senderName: "HappyClaw", content: "历史2", timestamp: "2026-12-06T00:02:00Z", isFromMe: true)
+        let freshGood = ChatMessage(id: "new-1", chatJid: key, sender: "u", senderName: "Alice", content: "新消息", timestamp: "2026-12-06T01:00:00Z", isFromMe: false)
+        let freshEmptyTs = ChatMessage(id: "new-empty-ts", chatJid: key, sender: "a", senderName: "HappyClaw", content: "缺时间戳回复", timestamp: "", isFromMe: true)
+
+        // Case 1: mixed fresh page with one empty-timestamp message must still preserve paginated history.
+        let mergedMixed = store.mergeMessageLists(fresh: [freshEmptyTs, freshGood], existing: [older1, older2], sessionKey: key)
+        #expect(mergedMixed.contains(where: { $0.id == "old-1" }))
+        #expect(mergedMixed.contains(where: { $0.id == "old-2" }))
+        #expect(mergedMixed.contains(where: { $0.id == "new-empty-ts" }))
+
+        // Case 2: fresh page where EVERY message has empty timestamp must still preserve paginated history.
+        let mergedAllEmpty = store.mergeMessageLists(fresh: [freshEmptyTs], existing: [older1, older2], sessionKey: key)
+        #expect(mergedAllEmpty.contains(where: { $0.id == "old-1" }))
+        #expect(mergedAllEmpty.contains(where: { $0.id == "old-2" }))
+        #expect(mergedAllEmpty.contains(where: { $0.id == "new-empty-ts" }))
+
+        // Case 3: sparse JSON message omitting `timestamp` falls back to `delivery_updated_at`.
+        let sparseJSON = Data(#"{"id":"m-sparse","content":"hi","is_from_me":true,"delivery_updated_at":"2026-12-06T02:00:00Z"}"#.utf8)
+        let decoded = try JSONDecoder().decode(ChatMessage.self, from: sparseJSON)
+        #expect(decoded.timestamp == "2026-12-06T02:00:00Z")
+
+        // Case 4: sparse WS `new_message` omitting `message.chat_jid` inherits top-level `chatJid`.
+        let wsFrame = #"{"type":"new_message","chatJid":"web:ws#agent:s1","message":{"id":"m-ws-sparse","content":"ok","is_from_me":true,"timestamp":"2026-12-06T02:01:00Z"}}"#
+        let parsed = HappyClawWebSocketClient.parseFrame(wsFrame)
+        if case let .newMessage(parsedJid, parsedMsg) = parsed {
+            #expect(parsedJid == key)
+            #expect(parsedMsg.chatJid == key)
+        } else {
+            Issue.record("Expected .newMessage frame")
+        }
+    }
+
+    @Test("Synthetic reply reconciliation rejects scheduled_task_result and refuses cross-run swallowing across consecutive runs (Issue #32)")
+    func syntheticMatchingProtectsScheduledTaskAndConsecutiveRunsWithoutUserMessage() throws {
+        let (defaults, suite) = try makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AppStore(
+            keychain: InMemoryCredentialStore(),
+            userDefaults: defaults,
+            cloudStore: InMemoryKeyValueCloudStore(),
+            autoRestore: false,
+            enableWebSocket: false
+        )
+
+        let key = "web:ws#agent:s1"
+        let userMsg = ChatMessage(id: "u-1", chatJid: key, sender: "u", senderName: "Alice", content: "连续执行", timestamp: "2026-12-06T01:00:00Z", isFromMe: false)
+        store.messagesBySessionKey[key] = [userMsg]
+
+        // 1. Live turn produces synthetic reply; out-of-band scheduled_task_result must NOT swallow it.
+        store.handleSocketEvent(.runStarted(chatJid: key, runId: "run-live"))
+        store.handleSocketEvent(.streamEvent(chatJid: key, payload: StreamEventPayload(eventType: "text_delta", text: "实时回复草稿", runId: "run-live")))
+        store.handleSocketEvent(.runFinished(chatJid: key, runId: "run-live"))
+
+        let scheduledMsg = ChatMessage(
+            id: "sched-1", chatJid: key, sender: "assistant", senderName: "HappyClaw",
+            content: "定时任务汇报", timestamp: "2026-12-06T01:00:02Z", isFromMe: true, sourceKind: "scheduled_task_result"
+        )
+        store.handleSocketEvent(.newMessage(chatJid: key, message: scheduledMsg))
+        #expect(store.messagesBySessionKey[key]?.contains(where: { $0.id == "reply-run-live" }) == true)
+        #expect(store.messagesBySessionKey[key]?.contains(where: { $0.id == "sched-1" }) == true)
+
+        let mergedWithSched = store.mergeMessageLists(
+            fresh: [userMsg, scheduledMsg],
+            existing: store.messagesBySessionKey[key] ?? [],
+            sessionKey: key
+        )
+        #expect(mergedWithSched.contains(where: { $0.id == "reply-run-live" }))
+        #expect(mergedWithSched.contains(where: { $0.id == "sched-1" }))
+
+        // 2. Two consecutive runs produce two unreplaced synthetics with no user message in between.
+        let key2 = "web:ws#agent:s2"
+        store.messagesBySessionKey[key2] = [
+            ChatMessage(id: "u-2", chatJid: key2, sender: "u", senderName: "Alice", content: "两步任务", timestamp: "2026-12-06T01:00:00Z", isFromMe: false)
+        ]
+        store.handleSocketEvent(.runStarted(chatJid: key2, runId: "run-1"))
+        store.handleSocketEvent(.streamEvent(chatJid: key2, payload: StreamEventPayload(eventType: "text_delta", text: "第一段输出", runId: "run-1")))
+        store.handleSocketEvent(.runStarted(chatJid: key2, runId: "run-2"))
+        store.handleSocketEvent(.streamEvent(chatJid: key2, payload: StreamEventPayload(eventType: "text_delta", text: "第二段输出", runId: "run-2")))
+        store.handleSocketEvent(.runFinished(chatJid: key2, runId: "run-2"))
+
+        // Run 1's persisted message arrives with deliveryRunId == "run-1" -> must replace ONLY reply-run-1, leaving reply-run-2 intact!
+        let dbRun1 = ChatMessage(
+            id: "db-run-1", chatJid: key2, sender: "assistant", senderName: "HappyClaw",
+            content: "第一段完整落库版本", timestamp: "2026-12-06T01:00:05Z", isFromMe: true,
+            turnId: "input-1", deliveryRunId: "run-1", sourceKind: "sdk_final"
+        )
+        store.handleSocketEvent(.newMessage(chatJid: key2, message: dbRun1))
+        let idsAfterDb1 = (store.messagesBySessionKey[key2] ?? []).map(\.id)
+        #expect(idsAfterDb1.contains("db-run-1"))
+        #expect(idsAfterDb1.contains("reply-run-2"))
+        #expect(!idsAfterDb1.contains("reply-run-1"))
+
+        // 3. When two unreplaced synthetics exist and an unattributed persisted message does NOT match either
+        //    by runId/turnId/content, refuse blind tail replacement so reply-run-b is never overwritten.
+        let key3 = "web:ws#agent:s3"
+        let u3 = ChatMessage(id: "u-3", chatJid: key3, sender: "u", senderName: "Alice", content: "多轮", timestamp: "2026-12-06T01:00:00Z", isFromMe: false)
+        store.messagesBySessionKey[key3] = [u3]
+        store.handleSocketEvent(.runStarted(chatJid: key3, runId: "run-a"))
+        store.handleSocketEvent(.streamEvent(chatJid: key3, payload: StreamEventPayload(eventType: "text_delta", text: "A草稿", runId: "run-a")))
+        store.handleSocketEvent(.runStarted(chatJid: key3, runId: "run-b"))
+        store.handleSocketEvent(.streamEvent(chatJid: key3, payload: StreamEventPayload(eventType: "text_delta", text: "B草稿", runId: "run-b")))
+        store.handleSocketEvent(.runFinished(chatJid: key3, runId: "run-b"))
+
+        let unattributed = ChatMessage(
+            id: "db-ambiguous", chatJid: key3, sender: "assistant", senderName: "HappyClaw",
+            content: "全新落库内容", timestamp: "2026-12-06T01:00:06Z", isFromMe: true,
+            turnId: "input-other", sourceKind: "sdk_final"
+        )
+        let mergedAmbiguous = store.mergeMessageLists(
+            fresh: [u3, unattributed],
+            existing: store.messagesBySessionKey[key3] ?? [],
+            sessionKey: key3
+        )
+        #expect(mergedAmbiguous.contains(where: { $0.id == "reply-run-b" }))
+        #expect(mergedAmbiguous.contains(where: { $0.id == "db-ambiguous" }))
+    }
 }

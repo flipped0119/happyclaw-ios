@@ -529,7 +529,7 @@ extension AppStore {
             guard self.isCurrentGeneration(generation) else { return }
             hydratedViaSingleRTT = true
             let existing = messagesBySessionKey[key] ?? []
-            messagesBySessionKey[key] = mergeMessageLists(fresh: hydrated.messages, existing: existing)
+            messagesBySessionKey[key] = mergeMessageLists(fresh: hydrated.messages, existing: existing, sessionKey: key)
             hasMoreMessagesBySessionKey[key] = hydrated.hasMore
             followUpsBySessionKey[key] = hydrated.followUps
             syncFollowUpContentIntoMessages(chatJid: key, items: hydrated.followUps)
@@ -564,7 +564,7 @@ extension AppStore {
                 let page = try await pageTask
                 guard self.isCurrentGeneration(generation) else { return }
                 let existing = messagesBySessionKey[key] ?? []
-                messagesBySessionKey[key] = mergeMessageLists(fresh: page.messages, existing: existing)
+                messagesBySessionKey[key] = mergeMessageLists(fresh: page.messages, existing: existing, sessionKey: key)
                 hasMoreMessagesBySessionKey[key] = page.hasMore
                 if activeSessionKey == key { requestScrollToBottom() }
             } catch {

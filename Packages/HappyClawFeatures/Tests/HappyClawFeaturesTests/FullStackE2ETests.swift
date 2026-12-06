@@ -413,6 +413,174 @@ struct FullStackE2ETests {
         await store.signOut()
         await Task.yield()
     }
+
+    @Test("Completion race recovery: empty stream + delayed DB persist + queued drain + sparse WS new_message over real loopback HTTP/1.1 + WS (Issue #32)")
+    @MainActor
+    func completionRaceRecoveryLoopbackE2E() async throws {
+        let server = try await LoopbackHappyClawServer()
+        defer { server.stop() }
+
+        let suiteName = "happyclaw.e2e.completion.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hc-e2e-completion-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let store = AppStore(
+            keychain: EphemeralKeychain(),
+            userDefaults: defaults,
+            urlSession: session,
+            stateCacheDirectory: cacheDir,
+            enableWebSocket: true
+        )
+        store.completionSyncDelays = [.milliseconds(120), .milliseconds(250)]
+
+        await store.signIn(
+            serverURL: "http://127.0.0.1:\(server.port)",
+            username: "e2e-tester",
+            password: "e2e-password"
+        )
+        #expect(store.connectionState == .connected(demo: false))
+        let wsReady = await waitUntil(timeoutMs: 3000) {
+            store.wsConnected && server.wsConnectionCount >= 1
+        }
+        #expect(wsReady)
+
+        // Scenario A: Seed a queued follow-up, start a run with NO text_delta, then emit run_finished
+        // BEFORE SQLite commits the reply and clears the queue.
+        server.setQueuedFollowUps([
+            [
+                "id": "fu-e2e-race",
+                "chat_jid": LoopbackHappyClawServer.runtimeJid,
+                "sender": "user-1",
+                "sender_name": "E2E Tester",
+                "content": "排队中的追问",
+                "timestamp": "2026-12-06T01:20:00.000Z",
+                "delivery_status": "queued",
+            ],
+        ])
+        server.broadcastWS([
+            "type": "follow_up_update",
+            "chatJid": LoopbackHappyClawServer.runtimeJid,
+            "items": [
+                [
+                    "id": "fu-e2e-race",
+                    "chat_jid": LoopbackHappyClawServer.runtimeJid,
+                    "sender": "user-1",
+                    "sender_name": "E2E Tester",
+                    "content": "排队中的追问",
+                    "timestamp": "2026-12-06T01:20:00.000Z",
+                    "delivery_status": "queued",
+                ],
+            ],
+        ])
+        let queueVisible = await waitUntil(timeoutMs: 2000) {
+            store.activeFollowUps.map(\.id) == ["fu-e2e-race"]
+        }
+        #expect(queueVisible)
+
+        server.broadcastWS([
+            "type": "run_started",
+            "chatJid": LoopbackHappyClawServer.runtimeJid,
+            "runId": "run-silent-race",
+        ])
+        server.broadcastWS([
+            "type": "stream_event",
+            "chatJid": LoopbackHappyClawServer.runtimeJid,
+            "event": [
+                "eventType": "tool_use_start",
+                "toolName": "Read",
+                "toolUseId": "tool-r1",
+                "runId": "run-silent-race",
+            ],
+        ])
+        let toolStreaming = await waitUntil(timeoutMs: 2000) {
+            store.activeReducer.isStreaming
+        }
+        #expect(toolStreaming)
+
+        // Emit run_finished BEFORE persisting the assistant reply in the loopback DB!
+        server.broadcastWS([
+            "type": "run_finished",
+            "chatJid": LoopbackHappyClawServer.runtimeJid,
+            "runId": "run-silent-race",
+        ])
+
+        // Simulate 60ms DB commit lag after run_finished, then commit reply and clear queued follow-ups.
+        try await Task.sleep(for: .milliseconds(60))
+        server.appendPersistedMessage([
+            "id": "m-delayed-commit-1",
+            "chat_jid": LoopbackHappyClawServer.runtimeJid,
+            "sender": "assistant",
+            "sender_name": "HappyClaw",
+            "content": "延迟落库的最终回复已自动补齐。",
+            "timestamp": "2026-12-06T01:20:05.000Z",
+            "is_from_me": 1,
+            "source_kind": "sdk_final",
+        ])
+        server.setQueuedFollowUps([])
+
+        // Without any manual pull-to-refresh, fast completion sync MUST surface the reply AND clear the queue.
+        let recoveredSilentReply = await waitUntil(timeoutMs: 3000) {
+            !store.activeReducer.isStreaming
+                && store.activeMessages.contains(where: { $0.id == "m-delayed-commit-1" })
+                && store.activeFollowUps.isEmpty
+        }
+        #expect(recoveredSilentReply)
+
+        // Scenario B: Sparse WS new_message with proactive_sdk_fallback (omitting sender/sender_name/timestamp)
+        // arrives while streaming -> must decode cleanly, display immediately, and finish streaming.
+        server.broadcastWS([
+            "type": "run_started",
+            "chatJid": LoopbackHappyClawServer.runtimeJid,
+            "runId": "run-fallback-sparse",
+        ])
+        server.broadcastWS([
+            "type": "stream_event",
+            "chatJid": LoopbackHappyClawServer.runtimeJid,
+            "event": [
+                "eventType": "text_delta",
+                "text": "正在汇总…",
+                "runId": "run-fallback-sparse",
+            ],
+        ])
+        let streamingB = await waitUntil(timeoutMs: 2000) {
+            store.activeReducer.isStreaming && store.activeReducer.partialText == "正在汇总…"
+        }
+        #expect(streamingB)
+
+        server.broadcastWS([
+            "type": "new_message",
+            "chatJid": LoopbackHappyClawServer.workspaceJid,
+            "agentId": LoopbackHappyClawServer.sessionId,
+            "message": [
+                "id": "m-sparse-fallback-1",
+                "chat_jid": LoopbackHappyClawServer.runtimeJid,
+                "content": "主动回退最终回复（缺省元数据也不丢帧）。",
+                "is_from_me": 1,
+                "source_kind": "proactive_sdk_fallback",
+                "workflow_runs": "unknown-shape",
+            ],
+        ])
+
+        let sparseDelivered = await waitUntil(timeoutMs: 2000) {
+            !store.activeReducer.isStreaming
+                && store.activeMessages.contains(where: { $0.id == "m-sparse-fallback-1" })
+        }
+        #expect(sparseDelivered)
+
+        await store.signOut()
+        await Task.yield()
+    }
 }
 
 // MARK: - Helpers
@@ -547,6 +715,12 @@ private final class LoopbackHappyClawServer: @unchecked Sendable {
     func appendPersistedMessage(_ msg: [String: Any]) {
         lock.withLock {
             persistedMessages.append(msg)
+        }
+    }
+
+    func setQueuedFollowUps(_ items: [[String: Any]]) {
+        lock.withLock {
+            queuedFollowUps = items
         }
     }
 

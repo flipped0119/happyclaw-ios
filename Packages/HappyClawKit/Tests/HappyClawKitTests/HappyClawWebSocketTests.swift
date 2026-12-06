@@ -545,4 +545,67 @@ struct HappyClawWebSocketTests {
         #expect(connectedCount == 2)
         #expect(backoffs.isEmpty)
     }
+
+    @Test("Fault-tolerant ChatMessage and new_message frame decoding never drops replies with sparse or evolving metadata")
+    func newMessageDecodesSparseAndUnknownMetadataWithoutDropping() throws {
+        // 1. Missing sender / sender_name / timestamp + malformed steps & workflow_runs payload
+        let rawFrame = """
+        {
+          "type": "new_message",
+          "chatJid": "web:home",
+          "agentId": "sess-1",
+          "message": {
+            "id": "msg-sparse-1",
+            "chat_jid": "web:home#agent:sess-1",
+            "content": "服务端已完成处理。",
+            "is_from_me": 1,
+            "source_kind": "proactive_sdk_fallback",
+            "steps": "unexpected-non-array",
+            "workflow_runs": [
+              { "taskId": "wf-1", "status": "completed", "phases": [{ "index": 0 }], "agents": [{ "index": 0, "state": "done" }] }
+            ]
+          }
+        }
+        """
+        let event = try #require(HappyClawWebSocketClient.parseFrame(rawFrame))
+        guard case let .newMessage(chatJid, msg) = event else {
+            Issue.record("Expected .newMessage event, got \(event)")
+            return
+        }
+        #expect(chatJid == "web:home#agent:sess-1")
+        #expect(msg.id == "msg-sparse-1")
+        #expect(msg.content == "服务端已完成处理。")
+        #expect(msg.isFromMe == true)
+        #expect(msg.sender == "")
+        #expect(msg.senderName == "")
+        #expect(msg.sourceKind == "proactive_sdk_fallback")
+        #expect(msg.steps == nil)
+        #expect(msg.workflowRuns?.count == 1)
+        #expect(msg.workflowRuns?.first?.taskId == "wf-1")
+        #expect(msg.workflowRuns?.first?.summary == "")
+        #expect(msg.workflowRuns?.first?.phases.first?.title == "")
+        #expect(msg.workflowRuns?.first?.agents.first?.label == "")
+
+        // 2. Malformed workflow_runs type (object instead of array) degrades to nil without dropping the message
+        let rawMalformedWorkflow = """
+        {
+          "type": "new_message",
+          "chatJid": "web:home#agent:sess-1",
+          "message": {
+            "id": "msg-sparse-2",
+            "content": "另一条回复",
+            "is_from_me": true,
+            "workflow_runs": { "unexpected": true }
+          }
+        }
+        """
+        let event2 = try #require(HappyClawWebSocketClient.parseFrame(rawMalformedWorkflow))
+        guard case let .newMessage(_, msg2) = event2 else {
+            Issue.record("Expected .newMessage event2, got \(event2)")
+            return
+        }
+        #expect(msg2.id == "msg-sparse-2")
+        #expect(msg2.content == "另一条回复")
+        #expect(msg2.workflowRuns == nil)
+    }
 }
