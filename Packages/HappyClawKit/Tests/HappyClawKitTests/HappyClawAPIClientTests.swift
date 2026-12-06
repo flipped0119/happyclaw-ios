@@ -1163,4 +1163,75 @@ struct HappyClawAPIClientTests {
         try await store.deleteModel(modelId: "verified-model")
         #expect(await store.isInstalled(modelId: "verified-model", requiredFiles: ["model.int8.onnx"]) == false)
     }
+
+    @Test("uploadWorkspaceFile appends agentId query parameter for worktree sessions and omits it when absent")
+    func uploadWorkspaceFileScopesByAgentId() async throws {
+        let baseURL = URL(string: "https://claw.example.com")!
+        let client = HappyClawAPIClient(baseURL: baseURL, sessionToken: "tok.sig", session: makeSession())
+        defer { MockURLProtocol.handler = nil }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var captured: [(path: String, agentId: String?, body: String)] = []
+
+        MockURLProtocol.handler = { req in
+            let bodyData: Data = {
+                if let direct = req.httpBody { return direct }
+                guard let stream = req.httpBodyStream else { return Data() }
+                stream.open()
+                defer { stream.close() }
+                var collected = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let read = stream.read(&buf, maxLength: 4096)
+                    if read <= 0 { break }
+                    collected.append(buf, count: read)
+                }
+                return collected
+            }()
+            let comps = req.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+            let agentId = comps?.queryItems?.first(where: { $0.name == "agentId" })?.value
+            let bodyText = String(data: bodyData, encoding: .utf8) ?? ""
+            lock.withLock {
+                captured.append((path: req.url?.path ?? "", agentId: agentId, body: bodyText))
+            }
+            return self.jsonResponse(
+                url: req.url!,
+                body: #"{"files":[{"name":"failure.log","path":"logs/failure.log","size":12}]}"#
+            )
+        }
+
+        // 1. Worktree session passes ?agentId=wt-pay and multipart path=logs
+        let scoped = try await client.uploadWorkspaceFile(
+            workspaceJid: "web:repo",
+            fileName: "failure.log",
+            data: Data("payment-fail".utf8),
+            mimeType: "text/plain",
+            subpath: "logs",
+            sessionId: "wt-pay"
+        )
+        #expect(scoped.first?.path == "logs/failure.log")
+
+        // 2. Nil or empty sessionId omits agentId query item
+        _ = try await client.uploadWorkspaceFile(
+            workspaceJid: "web:repo",
+            fileName: "root.txt",
+            data: Data("root".utf8),
+            sessionId: nil
+        )
+        _ = try await client.uploadWorkspaceFile(
+            workspaceJid: "web:repo",
+            fileName: "root2.txt",
+            data: Data("root2".utf8),
+            sessionId: ""
+        )
+
+        let records = lock.withLock { captured }
+        try #require(records.count == 3)
+        #expect(records[0].path == "/api/groups/web:repo/files")
+        #expect(records[0].agentId == "wt-pay")
+        #expect(records[0].body.contains("name=\"path\"\r\n\r\nlogs\r\n"))
+        #expect(records[0].body.contains("payment-fail"))
+        #expect(records[1].agentId == nil)
+        #expect(records[2].agentId == nil)
+    }
 }

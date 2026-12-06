@@ -1135,21 +1135,31 @@ extension AppStore {
         fileName: String,
         data: Data,
         mimeType: String = "application/octet-stream",
-        insertReference: Bool = false
+        subpath: String = "",
+        insertReference: Bool = false,
+        sessionKey: String? = nil
     ) async {
         let generation = loginGeneration
-        let targetSessionKey = activeSessionKey
-        guard let wsJid = selectedWorkspaceJid ?? workspaces.first?.jid else {
+        let targetSessionKey = sessionKey ?? activeSessionKey
+        let split = targetSessionKey.map(SessionAddress.split)
+        guard let wsJid = split?.0 ?? selectedWorkspaceJid ?? workspaces.first?.jid else {
             showToast("上传失败：请先选择工作区")
             return
         }
+        let targetSessionId: String? = {
+            if let sid = split?.1, !sid.isEmpty { return sid }
+            if selectedWorkspaceJid == wsJid, let sid = selectedSessionId, !sid.isEmpty { return sid }
+            return nil
+        }()
+        let normalizedSubpath = subpath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let demoPath = normalizedSubpath.isEmpty ? fileName : "\(normalizedSubpath)/\(fileName)"
         if isDemoMode {
             var current = filesByWorkspace[wsJid] ?? []
-            current.removeAll { $0.name == fileName }
-            current.append(WorkspaceFileEntry(name: fileName, path: fileName, type: "file", size: data.count))
+            current.removeAll { $0.path == demoPath || (normalizedSubpath.isEmpty && $0.name == fileName) }
+            current.append(WorkspaceFileEntry(name: fileName, path: demoPath, type: "file", size: data.count))
             filesByWorkspace[wsJid] = current
-            if insertReference {
-                insertFileReferenceToComposer(fileName)
+            if insertReference, activeSessionKey == targetSessionKey {
+                insertFileReferenceToComposer(demoPath)
             } else {
                 showToast("已上传 \(fileName) 到工作区")
             }
@@ -1167,16 +1177,18 @@ extension AppStore {
                 workspaceJid: wsJid,
                 fileName: fileName,
                 data: data,
-                mimeType: mimeType
+                mimeType: mimeType,
+                subpath: normalizedSubpath,
+                sessionId: targetSessionId
             )
             guard self.isCurrentGeneration(generation) else { return }
-            if let targetSessionKey, let sid = SessionAddress.split(targetSessionKey).1 {
+            if let sid = targetSessionId, activeSessionKey == targetSessionKey {
                 let request = UUID()
                 sharedData.fileRequestsByWorkspace[wsJid] = request
-                let subpath = currentFilesSubpath(for: wsJid)
+                let refreshSubpath = currentFilesSubpath(for: wsJid)
                 do {
-                    let files = try await client.fetchFiles(workspaceJid: wsJid, sessionId: sid, subpath: subpath)
-                    guard isCurrentGeneration(generation) else { return }
+                    let files = try await client.fetchFiles(workspaceJid: wsJid, sessionId: sid, subpath: refreshSubpath)
+                    guard isCurrentGeneration(generation), activeSessionKey == targetSessionKey else { return }
                     if sharedData.fileRequestsByWorkspace[wsJid] == request { filesByWorkspace[wsJid] = files }
                 } catch {
                     guard isCurrentGeneration(generation) else { return }
@@ -1184,7 +1196,7 @@ extension AppStore {
                 }
             }
             guard isCurrentGeneration(generation) else { return }
-            let uploadedPath = uploaded.first?.path ?? uploaded.first?.name ?? fileName
+            let uploadedPath = uploaded.first?.path ?? uploaded.first?.name ?? demoPath
             let uploadedName = uploaded.first?.name ?? fileName
             if insertReference, activeSessionKey == targetSessionKey {
                 insertFileReferenceToComposer(uploadedPath)

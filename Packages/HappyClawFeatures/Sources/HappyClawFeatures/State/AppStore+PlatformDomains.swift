@@ -434,7 +434,8 @@ extension AppStore {
             fileName: fileName,
             data: Data(bundleText.utf8),
             mimeType: "text/plain",
-            insertReference: false
+            insertReference: false,
+            sessionKey: sessionKey
         )
     }
 

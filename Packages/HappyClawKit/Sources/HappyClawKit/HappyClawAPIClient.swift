@@ -492,7 +492,8 @@ public actor HappyClawAPIClient {
         fileName: String,
         data: Data,
         mimeType: String = "application/octet-stream",
-        subpath: String = ""
+        subpath: String = "",
+        sessionId: String? = nil
     ) async throws -> [UploadedFileResult] {
         struct UploadEnvelope: Decodable {
             let files: [UploadedFileResult]?
@@ -516,9 +517,14 @@ public actor HappyClawAPIClient {
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
 
         let encoded = encodePathSegment(workspaceJid)
+        var queryItems: [URLQueryItem] = []
+        if let sessionId, !sessionId.isEmpty {
+            queryItems.append(URLQueryItem(name: "agentId", value: sessionId))
+        }
         let envelope: UploadEnvelope = try await requestRawBody(
             "POST",
             path: "/api/groups/\(encoded)/files",
+            queryItems: queryItems,
             bodyData: body,
             extraHeaders: ["Content-Type": "multipart/form-data; boundary=\(boundary)"]
         )

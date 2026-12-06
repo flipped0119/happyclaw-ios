@@ -802,4 +802,211 @@ struct AuditRegressionTests {
         #expect(store.voiceDictation.state == .idle)
     }
 
+    @Test("Same-name file uploads in two worktree sessions stay isolated by agentId and read back their own versions")
+    func dualWorktreeFileUploadIsolation() async throws {
+        let store = makeStore()
+        defer { AuditURLProtocol.handler = nil }
+
+        store.selectedWorkspaceJid = "web:repo"
+        store.selectedSessionId = "wt-login"
+
+        actor MockWorktreeFS {
+            // Map[agentId ?? "__default__"][relativePath] = file content
+            var filesByScope: [String: [String: String]] = [:]
+            var uploadAgentIds: [String?] = []
+
+            func write(agentId: String?, path: String, content: String) {
+                uploadAgentIds.append(agentId)
+                let scope = agentId ?? "__default__"
+                filesByScope[scope, default: [:]][path] = content
+            }
+
+            func list(agentId: String?) -> [(name: String, path: String, size: Int)] {
+                let scope = agentId ?? "__default__"
+                let entries = filesByScope[scope] ?? [:]
+                return entries.keys.sorted().map { p in
+                    let name = p.split(separator: "/").last.map(String.init) ?? p
+                    return (name: name, path: p, size: entries[p]?.utf8.count ?? 0)
+                }
+            }
+
+            func read(agentId: String?, path: String) -> String? {
+                let scope = agentId ?? "__default__"
+                return filesByScope[scope]?[path]
+            }
+
+            static func readBody(_ request: URLRequest) -> String {
+                if let direct = request.httpBody {
+                    return String(data: direct, encoding: .utf8) ?? ""
+                }
+                guard let stream = request.httpBodyStream else { return "" }
+                stream.open()
+                defer { stream.close() }
+                var collected = Data()
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buf, maxLength: 4096)
+                    if count <= 0 { break }
+                    collected.append(buf, count: count)
+                }
+                return String(data: collected, encoding: .utf8) ?? ""
+            }
+
+            static func extractMultipartField(_ body: String, name: String) -> String? {
+                let marker = "name=\"\(name)\""
+                guard let nameRange = body.range(of: marker),
+                      let contentStart = body.range(of: "\r\n\r\n", range: nameRange.upperBound..<body.endIndex),
+                      let contentEnd = body.range(of: "\r\n--", range: contentStart.upperBound..<body.endIndex)
+                else { return nil }
+                return String(body[contentStart.upperBound..<contentEnd.lowerBound])
+            }
+
+            static func extractFilename(_ body: String) -> String {
+                guard let start = body.range(of: "filename=\""),
+                      let end = body.range(of: "\"", range: start.upperBound..<body.endIndex)
+                else { return "unknown" }
+                return String(body[start.upperBound..<end.lowerBound])
+            }
+        }
+
+        let fs = MockWorktreeFS()
+
+        AuditURLProtocol.handler = { request in
+            let url = request.url!
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let agentId = comps?.queryItems?.first(where: { $0.name == "agentId" })?.value
+            let method = request.httpMethod ?? "GET"
+
+            if method == "POST" && url.path == "/api/groups/web:repo/files" {
+                let body = MockWorktreeFS.readBody(request)
+                let subpath = MockWorktreeFS.extractMultipartField(body, name: "path") ?? ""
+                let filename = MockWorktreeFS.extractFilename(body)
+                let content = MockWorktreeFS.extractMultipartField(body, name: "files") ?? ""
+                let relPath = subpath.isEmpty ? filename : "\(subpath)/\(filename)"
+                await fs.write(agentId: agentId, path: relPath, content: content)
+                let json = #"{"files":[{"name":"\#(filename)","path":"\#(relPath)","size":\#(content.utf8.count)}]}"#
+                return (200, json)
+            }
+
+            if method == "GET" && url.path == "/api/groups/web:repo/files" {
+                let items = await fs.list(agentId: agentId)
+                let entriesJSON = items.map {
+                    #"{"name":"\#($0.name)","path":"\#($0.path)","type":"file","size":\#($0.size)}"#
+                }.joined(separator: ",")
+                return (200, #"{"files":[\#(entriesJSON)]}"#)
+            }
+
+            if method == "GET" && url.path.hasPrefix("/api/groups/web:repo/files/content/") {
+                let encoded = String(url.path.dropFirst("/api/groups/web:repo/files/content/".count))
+                var base64 = encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                while base64.count % 4 != 0 { base64.append("=") }
+                let decodedPath = Data(base64Encoded: base64).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                if let content = await fs.read(agentId: agentId, path: decodedPath) {
+                    return (200, #"{"path":"\#(decodedPath)","content":"\#(content)","size":\#(content.utf8.count)}"#)
+                }
+                return (404, #"{"error":"File not found"}"#)
+            }
+
+            return (200, "{}")
+        }
+
+        // 1. Upload failure.log in Worktree A (wt-login) via chat composer path (insertReference: true)
+        await store.uploadFileToActiveWorkspace(
+            fileName: "failure.log",
+            data: Data("login-worktree-v1".utf8),
+            mimeType: "text/plain",
+            insertReference: true
+        )
+        #expect(store.composerText.contains(#"@"failure.log""#))
+        #expect(store.filesByWorkspace["web:repo"]?.map(\.path) == ["failure.log"])
+
+        // 2. Switch to Worktree B (wt-pay) and upload same-name failure.log with different content
+        store.selectedSessionId = "wt-pay"
+        store.composerText = ""
+        await store.uploadFileToActiveWorkspace(
+            fileName: "failure.log",
+            data: Data("payment-worktree-v2".utf8),
+            mimeType: "text/plain",
+            insertReference: true
+        )
+        #expect(store.composerText.contains(#"@"failure.log""#))
+
+        // 3. Also test subdirectory upload in Worktree B
+        await store.uploadFileToActiveWorkspace(
+            fileName: "trace.txt",
+            data: Data("pay-sub-trace".utf8),
+            mimeType: "text/plain",
+            subpath: "/logs/",
+            insertReference: false
+        )
+
+        // 4. Verify each worktree reads back its own version and default workspace root stayed untouched
+        let uploadScopes = await fs.uploadAgentIds
+        #expect(uploadScopes == ["wt-login", "wt-pay", "wt-pay"])
+        #expect(await fs.read(agentId: nil, path: "failure.log") == nil)
+
+        let client = try #require(store.apiClient)
+        let loginRead = try await client.fetchFileContent(workspaceJid: "web:repo", sessionId: "wt-login", path: "failure.log")
+        let payRead = try await client.fetchFileContent(workspaceJid: "web:repo", sessionId: "wt-pay", path: "failure.log")
+        let paySubRead = try await client.fetchFileContent(workspaceJid: "web:repo", sessionId: "wt-pay", path: "logs/trace.txt")
+        #expect(loginRead.content == "login-worktree-v1")
+        #expect(payRead.content == "payment-worktree-v2")
+        #expect(paySubRead.content == "pay-sub-trace")
+    }
+
+    @Test("Mid-flight worktree upload still targets originating session and never clobbers the newly active session")
+    func midFlightWorktreeUploadDoesNotLeakAcrossSessions() async throws {
+        let store = makeStore()
+        defer { AuditURLProtocol.handler = nil }
+
+        store.selectedWorkspaceJid = "web:repo"
+        store.selectedSessionId = "wt-login"
+        store.filesByWorkspace["web:repo"] = [WorkspaceFileEntry(name: "pay-only.swift", path: "pay-only.swift", type: "file")]
+
+        let started = AsyncStream.makeStream(of: Void.self)
+        let release = AsyncStream.makeStream(of: Void.self)
+        let lock = NSLock()
+        nonisolated(unsafe) var uploadedAgentId: String?
+        nonisolated(unsafe) var refreshedAfterSwitch = false
+
+        AuditURLProtocol.handler = { request in
+            let url = request.url!
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let agentId = comps?.queryItems?.first(where: { $0.name == "agentId" })?.value
+            if request.httpMethod == "POST" && url.path == "/api/groups/web:repo/files" {
+                lock.withLock { uploadedAgentId = agentId }
+                started.continuation.yield(())
+                for await _ in release.stream { break }
+                return (200, #"{"files":[{"name":"late.log","path":"late.log","size":4}]}"#)
+            }
+            if request.httpMethod == "GET" && url.path == "/api/groups/web:repo/files" {
+                lock.withLock { refreshedAfterSwitch = true }
+                return (200, #"{"files":[{"name":"login-only.log","path":"login-only.log","size":4}]}"#)
+            }
+            return (200, "{}")
+        }
+
+        let uploadTask = Task {
+            await store.uploadFileToActiveWorkspace(
+                fileName: "late.log",
+                data: Data("late".utf8),
+                mimeType: "text/plain",
+                insertReference: true
+            )
+        }
+        for await _ in started.stream { break }
+
+        // User switches from wt-login to wt-pay while upload is still in flight
+        store.selectedSessionId = "wt-pay"
+        store.composerText = "分析支付日志"
+        release.continuation.yield(())
+        await uploadTask.value
+
+        // Upload targeted wt-login, did not pollute wt-pay composer or overwrite wt-pay file list
+        #expect(lock.withLock { uploadedAgentId } == "wt-login")
+        #expect(lock.withLock { refreshedAfterSwitch } == false)
+        #expect(store.composerText == "分析支付日志")
+        #expect(store.filesByWorkspace["web:repo"]?.map(\.path) == ["pay-only.swift"])
+    }
+
 }

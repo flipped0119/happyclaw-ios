@@ -2133,7 +2133,8 @@ struct GlassChatComposer: View {
                             fileName: url.lastPathComponent,
                             data: data,
                             mimeType: mimeType,
-                            insertReference: true
+                            insertReference: true,
+                            sessionKey: targetSessionKey
                         )
                     } catch {
                         store.chatError = "读取文件失败：\(error.localizedDescription)"
@@ -2506,14 +2507,23 @@ struct SessionInspectorView: View {
             ) { result in
                 guard case let .success(urls) = result, let fileURL = urls.first else { return }
                 let refreshDir = currentSubpath
+                let targetSessionKey = store.activeSessionKey
                 Task {
                     let granted = fileURL.startAccessingSecurityScopedResource()
                     defer { if granted { fileURL.stopAccessingSecurityScopedResource() } }
                     let generation = store.loginGeneration
+                    guard store.isCurrentGeneration(generation), store.activeSessionKey == targetSessionKey else { return }
                     do {
                         let data = try Data(contentsOf: fileURL)
-                        await store.uploadFileToActiveWorkspace(fileName: fileURL.lastPathComponent, data: data)
-                        guard store.isCurrentGeneration(generation) else { return }
+                        let mimeType = UTType(filenameExtension: fileURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+                        await store.uploadFileToActiveWorkspace(
+                            fileName: fileURL.lastPathComponent,
+                            data: data,
+                            mimeType: mimeType,
+                            subpath: refreshDir,
+                            sessionKey: targetSessionKey
+                        )
+                        guard store.isCurrentGeneration(generation), store.activeSessionKey == targetSessionKey else { return }
                         await store.browseWorkspaceFiles(subpath: refreshDir)
                     } catch {
                         guard store.isCurrentGeneration(generation) else { return }
