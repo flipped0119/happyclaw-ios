@@ -1,0 +1,97 @@
+name: Prepare Apple runner
+description: >
+  Selects Xcode 27.1+ and sets cache locations. On the self-hosted Mac it uses persistent
+  DerivedData / SourcePackages / SwiftPM scratch directories under the runner root, prunes
+  old test results and clears the cache when free disk space drops below 15 GB.
+inputs:
+  require-sdk:
+    description: Optional regex that `xcodebuild -showsdks` must match
+    required: false
+    default: ""
+  xcodegen:
+    description: Ensure xcodegen is installed
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Select Xcode and cache locations
+      shell: bash
+      env:
+        REQUIRE_SDK: ${{ inputs.require-sdk }}
+        NEED_XCODEGEN: ${{ inputs.xcodegen }}
+        HC_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -euo pipefail
+        DEVELOPER_DIR=""
+        for candidate in /Applications/Xcode_27.2.app /Applications/Xcode-27.2.app /Applications/Xcode_27.1.app /Applications/Xcode-27.1.app /Applications/Xcode.app; do
+          if [ -d "$candidate/Contents/Developer" ]; then
+            DEVELOPER_DIR="$candidate/Contents/Developer"
+            break
+          fi
+        done
+        if [ -z "$DEVELOPER_DIR" ]; then
+          echo "::error::No Xcode 27 installation found" >&2
+          exit 1
+        fi
+        export DEVELOPER_DIR
+        echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+        # Hosted images also switch the global selection; the self-hosted Mac has no passwordless
+        # sudo and relies on DEVELOPER_DIR alone (honoured by xcrun, xcodebuild and swift).
+        if [ "$HC_RUNNER_ENVIRONMENT" = "github-hosted" ]; then
+          sudo xcode-select --switch "$DEVELOPER_DIR"
+        fi
+        xcodebuild -version
+        if [ -n "$REQUIRE_SDK" ]; then
+          xcodebuild -showsdks | grep -E "$REQUIRE_SDK"
+        fi
+
+        if [ "$HC_RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+          # The job-started hook is the security boundary for this machine (see ci/self-hosted/README.md).
+          if [ -z "${ACTIONS_RUNNER_HOOK_JOB_STARTED:-}" ]; then
+            echo "::error::Self-hosted runner has no job-started hook configured; refusing to run." >&2
+            exit 1
+          fi
+          runner_root="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+          cache_root="$runner_root/DerivedData"
+          mkdir -p "$cache_root"
+          free_kb="$(df -Pk "$runner_root" | awk 'NR==2 {print $4}')"
+          echo "Free disk before job: $((free_kb / 1024 / 1024)) GB"
+          if [ "$free_kb" -lt $((15 * 1024 * 1024)) ]; then
+            echo "::warning::Less than 15 GB free; clearing the self-hosted build cache"
+            rm -rf "$cache_root"
+            mkdir -p "$cache_root"
+            free_kb="$(df -Pk "$runner_root" | awk 'NR==2 {print $4}')"
+            echo "Free disk after clearing cache: $((free_kb / 1024 / 1024)) GB"
+          fi
+          # Test result bundles accumulate in persistent DerivedData; previous runs' results are not needed.
+          find "$cache_root" -maxdepth 4 -type d -path '*/Logs/Test' -prune -exec rm -rf {} + 2>/dev/null || true
+          {
+            echo "HC_SELF_HOSTED=1"
+            echo "HC_RUNNER_ROOT=$runner_root"
+            echo "HC_DERIVED_DATA_ROOT=$cache_root"
+            echo "CLONED_SOURCE_PACKAGES_DIR=$cache_root/SourcePackages"
+            echo "SPM_SCRATCH_ROOT=$cache_root/swiftpm"
+          } >> "$GITHUB_ENV"
+          {
+            echo "### Self-hosted runner"
+            echo ""
+            echo "- Free disk: $((free_kb / 1024 / 1024)) GB"
+          } >> "$GITHUB_STEP_SUMMARY"
+        else
+          {
+            echo "HC_SELF_HOSTED=0"
+            echo "HC_DERIVED_DATA_ROOT=$RUNNER_TEMP/DerivedData"
+            echo "CLONED_SOURCE_PACKAGES_DIR=$GITHUB_WORKSPACE/.ci-spm-cache/SourcePackages"
+            echo "SPM_SCRATCH_ROOT="
+          } >> "$GITHUB_ENV"
+        fi
+
+        if [ "$NEED_XCODEGEN" = "true" ] && ! command -v xcodegen >/dev/null 2>&1; then
+          if [ "$HC_RUNNER_ENVIRONMENT" = "self-hosted" ]; then
+            # Jobs do not install packages on the shared Mac.
+            echo "::error::xcodegen is not installed on the self-hosted runner (brew install xcodegen)." >&2
+            exit 1
+          fi
+          brew install xcodegen
+        fi

@@ -26,9 +26,18 @@ permissions:
   contents: write
 
 jobs:
+  pick-runner:
+    name: Pick runner
+    uses: ./.github/workflows/pick-runner.yml
+    permissions:
+      contents: read
+      actions: read
+
   test-swiftpm:
     name: Verify SwiftPM Tests Before macOS Packaging
-    runs-on: xcode-27
+    needs: pick-runner
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"xcode-27"') }}
     timeout-minutes: 20
 
     steps:
@@ -36,29 +45,24 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Select Xcode 27.1+
-        run: |
-          set -euo pipefail
-          for candidate in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app /Applications/Xcode.app; do
-            if [ -d "$candidate/Contents/Developer" ]; then
-              DEVELOPER_DIR="$candidate/Contents/Developer"
-              break
-            fi
-          done
-          sudo xcode-select --switch "$DEVELOPER_DIR"
-          xcodebuild -version
+        uses: ./.github/actions/prepare-apple-runner
+        with:
+          xcodegen: "false"
 
       - name: Static crash guards & SwiftPM tests
         run: |
           set -euo pipefail
           bash ci/check_crash_guards.sh
           for pkg in HappyClawCore HappyClawKit HappyClawDesignSystem HappyClawFeatures; do
-            (cd "Packages/$pkg" && swift test)
+            # Self-hosted runs keep SwiftPM build products in the persistent cache directory.
+            (cd "Packages/$pkg" && set -- ${SPM_SCRATCH_ROOT:+--scratch-path "$SPM_SCRATCH_ROOT/$pkg"} && swift test ${@+"$@"})
           done
 
   build-macos:
     name: Build & Package HappyClawMac (Xcode 27)
-    needs: test-swiftpm
-    runs-on: xcode-27
+    needs: [pick-runner, test-swiftpm]
+    if: ${{ !cancelled() && needs.test-swiftpm.result == 'success' }}
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"xcode-27"') }}
     timeout-minutes: 35
 
     steps:
@@ -68,17 +72,7 @@ jobs:
           fetch-depth: 0
 
       - name: Select Xcode 27.1+
-        run: |
-          set -euo pipefail
-          for candidate in /Applications/Xcode_27.2.app /Applications/Xcode_27.1.app /Applications/Xcode.app; do
-            if [ -d "$candidate/Contents/Developer" ]; then
-              DEVELOPER_DIR="$candidate/Contents/Developer"
-              break
-            fi
-          done
-          sudo xcode-select --switch "$DEVELOPER_DIR"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          xcodebuild -version
+        uses: ./.github/actions/prepare-apple-runner
 
       - name: Resolve version
         env:
@@ -99,7 +93,6 @@ jobs:
       - name: Generate Xcode project
         run: |
           set -euo pipefail
-          brew install xcodegen
           ruby ci/generate_project.rb
 
       - name: Build macOS app archive (.dmg + .zip)
@@ -112,6 +105,8 @@ jobs:
             -configuration Release \
             -destination "generic/platform=macOS" \
             -archivePath "$archive_path" \
+            -derivedDataPath "${RUNNER_TEMP}/DerivedData-macos-release" \
+            -clonedSourcePackagesDirPath "$CLONED_SOURCE_PACKAGES_DIR" \
             MARKETING_VERSION="${MARKETING_VERSION}" \
             CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
             CODE_SIGNING_ALLOWED=NO \

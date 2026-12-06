@@ -1,0 +1,60 @@
+name: Pick Apple runner
+
+# Reusable: prefer the self-hosted Mac runner (label hc-apple-mini) when its heartbeat
+# (repository variable HC_MINI_RUNNER, written by the Mac) says it is online and idle, nothing is
+# queued for it and the actor is trusted; otherwise fall back to the GitHub-hosted `xcode-27`
+# runner. Uses no secrets; fork pull requests and collaborators always fall back.
+
+on:
+  workflow_call:
+    inputs:
+      allow-self-hosted:
+        description: Set false to always use the GitHub-hosted runner for this workflow
+        type: boolean
+        required: false
+        default: true
+      not-allowed-reason:
+        description: Reason shown in the job summary when allow-self-hosted is false
+        type: string
+        required: false
+        default: "Self-hosted runner not allowed for this workflow"
+    outputs:
+      runner:
+        description: "JSON value to pass to runs-on via fromJSON"
+        value: ${{ jobs.pick.outputs.runner }}
+      kind:
+        description: self-hosted or hosted
+        value: ${{ jobs.pick.outputs.kind }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pick:
+    name: Pick runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      runner: ${{ steps.pick.outputs.runner || '"xcode-27"' }}
+      kind: ${{ steps.pick.outputs.kind || 'hosted' }}
+    steps:
+      - name: Checkout picker script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: ci/pick_runner.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Pick runner
+        id: pick
+        continue-on-error: true
+        env:
+          HC_MINI_RUNNER: ${{ vars.HC_MINI_RUNNER }}
+          ACTOR: ${{ github.actor }}
+          TRUSTED_ACTORS: ${{ vars.HC_MINI_TRUSTED_ACTORS || github.repository_owner }}
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_PREFERENCE: ${{ vars.RUNNER_PREFERENCE || 'auto' }}
+          SELF_HOSTED_ALLOWED: ${{ inputs.allow-self-hosted && '1' || '0' }}
+          NOT_ALLOWED_REASON: ${{ inputs.not-allowed-reason }}
+        run: bash ci/pick_runner.sh
