@@ -62,8 +62,13 @@ jobs:
       - name: Native iOS UX & architecture baseline guard
         run: |
           set -euo pipefail
-          # Core management surfaces must use native List/Form + searchable/DisclosureGroup rather than hand-rolled ScrollView cards.
-          grep -q "DisclosureGroup(" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Features/Workspaces/WorkspacesFeatureView.swift
+          # Core management surfaces must use native List/Form + searchable; workspace directory views
+          # use flat sibling rows + hcDirectoryRowActions (no DisclosureGroup swipe-action leakage).
+          grep -q "List {" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Features/Workspaces/WorkspacesFeatureView.swift
+          grep -q "hcDirectoryRowActions(for: row.swipeScope" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Features/Workspaces/WorkspacesFeatureView.swift
+          grep -q "hcDirectoryRowActions(for: row.swipeScope" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Shell/HappyClawRootView.swift
+          ! grep -q "DisclosureGroup(" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Features/Workspaces/WorkspacesFeatureView.swift
+          ! grep -q "DisclosureGroup(" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Shell/HappyClawRootView.swift
           grep -q "\.searchable(" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Features/Workspaces/WorkspacesFeatureView.swift
           grep -q "\.searchable(" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Shell/HappyClawRootView.swift
           grep -q "List {" Packages/HappyClawFeatures/Sources/HappyClawFeatures/Features/Chat/ModelPickerSheet.swift

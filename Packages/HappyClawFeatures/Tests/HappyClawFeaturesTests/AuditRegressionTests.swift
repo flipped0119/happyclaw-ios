@@ -802,4 +802,133 @@ struct AuditRegressionTests {
         #expect(store.voiceDictation.state == .idle)
     }
 
+    @Test("HCWorkspaceDirectoryLayout emits isolated sibling rows with unique IDs, pagination, and search expansion")
+    func workspaceDirectoryLayoutBuilder() {
+        let home = WorkspaceGroup(
+            jid: "web:home",
+            name: "Admin Home",
+            folder: "home",
+            isHome: true,
+            isMyHome: true
+        )
+        let project = WorkspaceGroup(
+            jid: "web:oncall",
+            name: "报销财务 Oncall",
+            folder: "oncall",
+            isHome: false,
+            isMyHome: false
+        )
+        let emptyWs = WorkspaceGroup(
+            jid: "web:empty",
+            name: "空工作区",
+            folder: "empty",
+            isHome: false,
+            isMyHome: false
+        )
+        let projectSessions: [SessionInfo] = (1...8).map { i in
+            SessionInfo(
+                id: "s-\(i)",
+                name: "会话 \(i)",
+                status: i == 1 ? "running" : "idle",
+                createdAt: "2026-12-06T00:00:00Z",
+                lastMessagePreview: i == 7 ? "特殊关键词匹配" : nil
+            )
+        }
+        let sessionsByWs: [String: [SessionInfo]] = [
+            home.jid: [SessionInfo(id: "main", name: "主对话", createdAt: "2026-12-06T00:00:00Z")],
+            project.jid: projectSessions,
+            emptyWs.jid: [],
+        ]
+
+        // 1. Collapsed home + expanded project (paginated to 6) + expanded empty workspace
+        let rows = HCWorkspaceDirectoryLayout.rows(
+            workspaces: [home, project, emptyWs],
+            sessionsByWorkspace: sessionsByWs,
+            trimmedQuery: "",
+            isLoadingSessions: false,
+            isWorkspaceExpanded: { $0 != home.jid },
+            visibleSessionLimit: { _ in 6 },
+            initialSessionsPerWorkspace: 6
+        )
+
+        #expect(Set(rows.map(\.id)).count == rows.count)
+        #expect(rows.map(\.id) == [
+            "ws-header#web:home",
+            "ws-header#web:oncall",
+            "web:oncall#s-1",
+            "web:oncall#s-2",
+            "web:oncall#s-3",
+            "web:oncall#s-4",
+            "web:oncall#s-5",
+            "web:oncall#s-6",
+            "ws-more#web:oncall",
+            "ws-header#web:empty",
+            "ws-empty#web:empty",
+        ])
+
+        // Swipe scopes are strictly isolated per sibling row and directly drive HCDirectoryRowActionsModifier
+        #expect(rows[0].swipeScope == .workspace(workspace: home, canDeleteAndPin: false))
+        #expect(rows[1].swipeScope == .workspace(workspace: project, canDeleteAndPin: true))
+        for (offset, sessionIdx) in (2...7).enumerated() {
+            #expect(rows[sessionIdx].swipeScope == .session(workspace: project, session: projectSessions[offset]))
+        }
+        #expect(rows[8].swipeScope == .disabled)
+        #expect(rows[9].swipeScope == .workspace(workspace: emptyWs, canDeleteAndPin: true))
+        #expect(rows[10].swipeScope == .disabled)
+
+        if case let .workspaceHeader(_, _, count, hasRunning, isExpanded, _) = rows[1].kind {
+            #expect(count == 8)
+            #expect(hasRunning == true)
+            #expect(isExpanded == true)
+        } else {
+            Issue.record("Expected workspaceHeader row for web:oncall")
+        }
+        if case let .showMore(jid, remaining) = rows[8].kind {
+            #expect(jid == project.jid)
+            #expect(remaining == 2)
+        } else {
+            Issue.record("Expected showMore row for web:oncall")
+        }
+
+        // 2. Expanded beyond initial limit emits collapse row instead of showMore
+        let fullyExpanded = HCWorkspaceDirectoryLayout.rows(
+            workspaces: [project],
+            sessionsByWorkspace: sessionsByWs,
+            trimmedQuery: "",
+            isLoadingSessions: false,
+            isWorkspaceExpanded: { _ in true },
+            visibleSessionLimit: { _ in 12 },
+            initialSessionsPerWorkspace: 6
+        )
+        #expect(fullyExpanded.last?.id == "ws-collapse#web:oncall")
+        #expect(fullyExpanded.last?.swipeScope == .disabled)
+
+        // 3. Loading empty workspace emits loading row with .disabled swipeScope
+        let loadingRows = HCWorkspaceDirectoryLayout.rows(
+            workspaces: [emptyWs],
+            sessionsByWorkspace: sessionsByWs,
+            trimmedQuery: "",
+            isLoadingSessions: true,
+            isWorkspaceExpanded: { _ in true },
+            visibleSessionLimit: { _ in 6 },
+            initialSessionsPerWorkspace: 6
+        )
+        #expect(loadingRows.map(\.id) == ["ws-header#web:empty", "ws-loading#web:empty"])
+        #expect(loadingRows[1].swipeScope == .disabled)
+
+        // 4. Search auto-expands collapsed workspaces and bypasses pagination for matching previews
+        let searchRows = HCWorkspaceDirectoryLayout.rows(
+            workspaces: [project],
+            sessionsByWorkspace: sessionsByWs,
+            trimmedQuery: "特殊关键词",
+            isLoadingSessions: false,
+            isWorkspaceExpanded: { _ in false },
+            visibleSessionLimit: { _ in 6 },
+            initialSessionsPerWorkspace: 6
+        )
+        #expect(searchRows.map(\.id) == ["ws-header#web:oncall", "web:oncall#s-7"])
+        #expect(searchRows[0].swipeScope == .workspace(workspace: project, canDeleteAndPin: true))
+        #expect(searchRows[1].swipeScope == .session(workspace: project, session: projectSessions[6]))
+    }
+
 }
