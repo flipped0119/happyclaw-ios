@@ -60,6 +60,20 @@ struct ChatFeatureView: View {
         isComposerFocused || isHardwareOrSoftwareKeyboardShown
     }
 
+    private var composerHorizontalPadding: CGFloat {
+        #if os(iOS)
+        return HCComposerLayoutPolicy.composerHorizontalPadding(
+            isRegularWidth: horizontalSizeClass == .regular,
+            hasVerticalSideToolbar: toolbarVerticalEdge != nil
+        )
+        #else
+        return HCComposerLayoutPolicy.composerHorizontalPadding(
+            isRegularWidth: true,
+            hasVerticalSideToolbar: false
+        )
+        #endif
+    }
+
     private var horizontalPadding: CGFloat {
         #if os(iOS)
         if horizontalSizeClass == .regular { return 24 }
@@ -300,8 +314,8 @@ struct ChatFeatureView: View {
                     isComposerFocused: $isComposerFocused,
                     isKeyboardActive: isKeyboardActive
                 )
-                .frame(maxWidth: 860)
-                .padding(.horizontal, horizontalPadding)
+                .frame(maxWidth: HCComposerLayoutPolicy.composerMaxWidth)
+                .padding(.horizontal, composerHorizontalPadding)
                 .padding(.top, 4)
                 .padding(.bottom, isKeyboardActive ? 4 : 6)
                 .frame(maxWidth: .infinity)

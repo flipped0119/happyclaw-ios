@@ -26,6 +26,8 @@ final class ComposerVoiceDictation {
         case transcribing
     }
 
+    static let defaultErrorAutoDismissDuration: Duration = .seconds(4)
+
     var state: State = .idle
     var isRecording: Bool { state == .recording }
     var isTranscribing: Bool { state == .transcribing }
@@ -34,6 +36,77 @@ final class ComposerVoiceDictation {
     var audioLevel: Float = 0
     var elapsedSeconds: Int = 0
     var activeEngineBadge: String = ""
+
+    @ObservationIgnored private let errorAutoDismissDuration: Duration
+    @ObservationIgnored private let errorDismissSleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private var errorDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var errorGeneration: UInt64 = 0
+    @ObservationIgnored private var lastDictatedText: String?
+
+    init(
+        errorAutoDismissDuration: Duration = ComposerVoiceDictation.defaultErrorAutoDismissDuration,
+        errorDismissSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
+        self.errorAutoDismissDuration = errorAutoDismissDuration
+        self.errorDismissSleep = errorDismissSleep
+    }
+
+    func presentError(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            dismissError()
+            return
+        }
+        errorGeneration &+= 1
+        let token = errorGeneration
+        errorDismissTask?.cancel()
+        errorMessage = trimmed
+        let duration = errorAutoDismissDuration
+        let sleep = errorDismissSleep
+        errorDismissTask = Task { @MainActor [weak self] in
+            do {
+                try await sleep(duration)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, self.errorGeneration == token else { return }
+            self.errorMessage = nil
+            self.errorDismissTask = nil
+        }
+    }
+
+    func dismissError() {
+        errorGeneration &+= 1
+        errorDismissTask?.cancel()
+        errorDismissTask = nil
+        errorMessage = nil
+        lastDictatedText = nil
+    }
+
+    func emitDictatedText(_ text: String, via handler: (@MainActor (String) -> Void)?) {
+        lastDictatedText = text
+        handler?(text)
+    }
+
+    /// Dismisses an active dictation error only on genuine user edits, ignoring the programmatic
+    /// `onChange(of: composerText)` tick triggered when dictation emits a partial transcript right
+    /// before failing.
+    func handleComposerTextChanged(from oldValue: String, to newValue: String) {
+        guard oldValue != newValue else { return }
+        if let dictated = lastDictatedText, newValue == dictated {
+            lastDictatedText = nil
+            return
+        }
+        lastDictatedText = nil
+        if errorMessage != nil {
+            dismissError()
+        }
+    }
+
+    func failAndCancel(_ message: String) {
+        cancel(clearError: false)
+        presentError(message)
+    }
 
     #if os(iOS) || os(macOS)
     @ObservationIgnored private var audioEngine: AVAudioEngine?
@@ -108,7 +181,10 @@ final class ComposerVoiceDictation {
         }
     }
 
-    func cancel() {
+    func cancel(clearError: Bool = true) {
+        if clearError {
+            dismissError()
+        }
         #if os(iOS) || os(macOS)
         _ = nextGeneration()
         activeTranscriptionTask?.cancel()
@@ -119,18 +195,18 @@ final class ComposerVoiceDictation {
         doubaoChunkTask = nil
 
         teardownAudioEngineOnly()
-        deactivateAudioSession()
-
-        if let client = doubaoClient {
-            doubaoClient = nil
-            Task { await client.cancelImmediately() }
-        }
         #if os(iOS)
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
         recognitionTask = nil
         #endif
+        deactivateAudioSession()
+
+        if let client = doubaoClient {
+            doubaoClient = nil
+            Task { await client.cancelImmediately() }
+        }
         sampleBuffer.clear()
         audioLevel = 0
         elapsedSeconds = 0
@@ -157,7 +233,7 @@ final class ComposerVoiceDictation {
         onTextUpdate: @escaping @MainActor (String) -> Void
     ) async {
         #if os(iOS) || os(macOS)
-        errorMessage = nil
+        dismissError()
         activeStore = store
         identityGeneration = store.loginGeneration
         sessionKey = store.activeSessionKey
@@ -166,7 +242,7 @@ final class ComposerVoiceDictation {
         guard await Self.requestMicrophonePermissionNonisolated() else {
             if isCurrentSession(expectedGeneration) {
                 state = .idle
-                errorMessage = "请在系统设置中允许 HappyClaw 访问麦克风。"
+                presentError("请在系统设置中允许 HappyClaw 访问麦克风。")
             }
             return
         }
@@ -188,7 +264,7 @@ final class ComposerVoiceDictation {
             await startAppleSystemDictation(expectedGeneration: expectedGeneration, onTextUpdate: onTextUpdate)
             #else
             state = .idle
-            errorMessage = "macOS 端请选择服务端、OpenAI 兼容、豆包 2.0 或端侧离线模型进行语音识别。"
+            presentError("macOS 端请选择服务端、OpenAI 兼容、豆包 2.0 或端侧离线模型进行语音识别。")
             #endif
 
         case .doubaoSAUC:
@@ -265,8 +341,7 @@ final class ComposerVoiceDictation {
             state = .recording
             startElapsedTimer(expectedGeneration: expectedGeneration)
         } catch {
-            errorMessage = "启动录音失败：\(error.localizedDescription)"
-            cancel()
+            failAndCancel("启动录音失败：\(error.localizedDescription)")
         }
     }
 
@@ -281,7 +356,7 @@ final class ComposerVoiceDictation {
               !prefs.doubaoAppKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !accessKey.isEmpty else {
             state = .idle
-            errorMessage = DoubaoASRError.missingCredentials.errorDescription
+            presentError(DoubaoASRError.missingCredentials.errorDescription ?? "请先配置豆包语音 App Key 与 Access Key。")
             return
         }
 
@@ -305,14 +380,13 @@ final class ComposerVoiceDictation {
                               self.isCurrentSession(expectedGeneration),
                               self.state == .recording else { return }
                         self.latestDoubaoTranscript = text
-                        onTextUpdate(self.baseDraftPrefix + text)
+                        self.emitDictatedText(self.baseDraftPrefix + text, via: onTextUpdate)
                     }
                 },
                 onError: { [weak self] errMsg in
                     Task { @MainActor [weak self] in
                         guard let self, self.isCurrentSession(expectedGeneration) else { return }
-                        self.errorMessage = errMsg
-                        self.cancel()
+                        self.failAndCancel(errMsg)
                     }
                 }
             )
@@ -358,8 +432,7 @@ final class ComposerVoiceDictation {
                         } catch {
                             await MainActor.run {
                                 guard self.isCurrentSession(expectedGeneration) else { return }
-                                self.errorMessage = error.localizedDescription
-                                self.cancel()
+                                self.failAndCancel(error.localizedDescription)
                             }
                             break
                         }
@@ -368,8 +441,7 @@ final class ComposerVoiceDictation {
             }
         } catch {
             if isCurrentSession(expectedGeneration) {
-                errorMessage = "连接豆包 2.0 失败：\(error.localizedDescription)"
-                cancel()
+                failAndCancel("连接豆包 2.0 失败：\(error.localizedDescription)")
             }
         }
     }
@@ -409,11 +481,11 @@ final class ComposerVoiceDictation {
                     guard isCurrentSession(expectedGeneration), !Task.isCancelled else { return }
                     let resolved = finalText.isEmpty ? latestDoubaoTranscript : finalText
                     if !resolved.isEmpty {
-                        onTextUpdateHandler?(baseDraftPrefix + resolved)
+                        emitDictatedText(baseDraftPrefix + resolved, via: onTextUpdateHandler)
                     }
                 } catch {
                     guard isCurrentSession(expectedGeneration), !Task.isCancelled else { return }
-                    errorMessage = error.localizedDescription
+                    presentError(error.localizedDescription)
                 }
             }
             return
@@ -476,13 +548,13 @@ final class ComposerVoiceDictation {
                 guard isCurrentSession(expectedGeneration), !Task.isCancelled else { return }
                 let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleaned.isEmpty {
-                    onTextUpdateHandler?(baseDraftPrefix + cleaned)
+                    emitDictatedText(baseDraftPrefix + cleaned, via: onTextUpdateHandler)
                 } else {
-                    errorMessage = "未识别到清晰语音，请重试。"
+                    presentError("未识别到清晰语音，请重试。")
                 }
             } catch {
                 guard isCurrentSession(expectedGeneration), !Task.isCancelled else { return }
-                errorMessage = error.localizedDescription
+                presentError(error.localizedDescription)
             }
         }
     }
@@ -649,7 +721,7 @@ final class ComposerVoiceDictation {
         guard isCurrentSession(expectedGeneration), !Task.isCancelled else { return }
         guard speechAuth == .authorized else {
             state = .idle
-            errorMessage = "请在系统设置中开启语音识别权限。"
+            presentError("请在系统设置中开启语音识别权限。")
             return
         }
         let language = activeStore?.voicePreferences.language ?? "auto"
@@ -657,7 +729,7 @@ final class ComposerVoiceDictation {
         let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer()
         guard let recognizer, recognizer.isAvailable else {
             state = .idle
-            errorMessage = "当前系统听写服务暂不可用。"
+            presentError("当前系统听写服务暂不可用。")
             return
         }
 
@@ -688,17 +760,17 @@ final class ComposerVoiceDictation {
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrentSession(expectedGeneration) else { return }
                     if let transcript, !transcript.isEmpty {
-                        onTextUpdate(self.baseDraftPrefix + transcript)
+                        self.emitDictatedText(self.baseDraftPrefix + transcript, via: onTextUpdate)
                     }
-                    if failed { self.errorMessage = "系统听写失败，请重试。" }
-                    if isFinal || failed {
+                    if failed {
+                        self.failAndCancel("系统听写失败，请重试。")
+                    } else if isFinal {
                         self.cancel()
                     }
                 }
             }
         } catch {
-            errorMessage = "启动系统听写失败：\(error.localizedDescription)"
-            cancel()
+            failAndCancel("启动系统听写失败：\(error.localizedDescription)")
         }
     }
     #endif

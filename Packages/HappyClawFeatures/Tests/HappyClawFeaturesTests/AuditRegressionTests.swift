@@ -781,25 +781,216 @@ struct AuditRegressionTests {
         #expect(store.mfaChallenge == nil)
     }
 
-    @Test("Every session switch and failed-message retry ends the current dictation lifecycle")
+    @Test("Every session switch and failed-message retry ends the current dictation lifecycle and clears errors")
     func dictationLifecycle() async throws {
         let store = makeStore()
         store.voiceDictation.state = .recording
+        store.voiceDictation.presentError("系统听写失败，请重试。")
+        #expect(store.voiceDictation.errorMessage == "系统听写失败，请重试。")
         store.selectedSessionId = "other"
         #expect(store.voiceDictation.state == .idle)
+        #expect(store.voiceDictation.errorMessage == nil)
+
         store.voiceDictation.state = .transcribing
+        store.voiceDictation.presentError("网络异常")
         store.selectedWorkspaceJid = "web:other"
         #expect(store.voiceDictation.state == .idle)
+        #expect(store.voiceDictation.errorMessage == nil)
+
         AuditURLProtocol.handler = { _ in (500, #"{"error":"offline"}"#) }
         defer { AuditURLProtocol.handler = nil }
         store.composerText = "draft"
         store.voiceDictation.state = .recording
+        store.voiceDictation.presentError("识别失败")
         #expect(await store.sendCurrentDraft() == false)
         #expect(store.voiceDictation.state == .idle)
+        #expect(store.voiceDictation.errorMessage == nil)
+
         let pending = try #require(store.pendingOutgoing.values.first)
         store.voiceDictation.state = .recording
+        store.voiceDictation.presentError("重试前错误")
         await store.retryPendingMessage(pending.id)
         #expect(store.voiceDictation.state == .idle)
+        #expect(store.voiceDictation.errorMessage == nil)
     }
 
+    @Test("Dictation error banner auto-dismisses, resets on newer errors, and supports manual dismissal")
+    func dictationErrorAutoDismissAndReset() async throws {
+        // 1. Deterministic sleeper verifies generation guard: an older timer completing never clears a newer error.
+        let gate = DictationSleepGate()
+        let controlled = ComposerVoiceDictation(
+            errorAutoDismissDuration: .seconds(4),
+            errorDismissSleep: { _ in
+                await gate.wait()
+            }
+        )
+        controlled.presentError("系统听写失败，请重试。")
+        #expect(controlled.errorMessage == "系统听写失败，请重试。")
+        await gate.waitForCount(1)
+
+        controlled.presentError("第二次错误")
+        #expect(controlled.errorMessage == "第二次错误")
+        await gate.waitForCount(2)
+
+        // Complete the first (stale) timer without throwing — generation guard must preserve the newer error.
+        await gate.resumeFirst()
+        await Task.yield()
+        #expect(controlled.errorMessage == "第二次错误")
+
+        // Complete the second (active) timer — error clears cleanly.
+        await gate.resumeFirst()
+        for _ in 0 ..< 50 where controlled.errorMessage != nil {
+            await Task.yield()
+        }
+        #expect(controlled.errorMessage == nil)
+
+        // Manual dismissal clears immediately without waiting for timeout.
+        controlled.presentError("可手动关闭的错误")
+        #expect(controlled.errorMessage == "可手动关闭的错误")
+        controlled.dismissError()
+        #expect(controlled.errorMessage == nil)
+        await gate.resumeAll()
+
+        // Blank/whitespace errors are normalized away instead of rendering an empty red badge.
+        controlled.presentError("   \n ")
+        #expect(controlled.errorMessage == nil)
+
+        // 2. Programmatic partial-transcript write right before failure must NOT trigger immediate dismissal
+        //    when SwiftUI fires `onChange(of: composerText)` on the next tick; only a genuine user edit dismisses it.
+        var composerText = ""
+        controlled.emitDictatedText("你好世界") { next in
+            composerText = next
+        }
+        controlled.failAndCancel("系统听写失败，请重试。")
+        #expect(controlled.errorMessage == "系统听写失败，请重试。")
+        controlled.handleComposerTextChanged(from: "", to: composerText)
+        #expect(controlled.errorMessage == "系统听写失败，请重试。")
+        controlled.handleComposerTextChanged(from: composerText, to: composerText + "！")
+        #expect(controlled.errorMessage == nil)
+        await gate.resumeAll()
+
+        // 3. Real Task.sleep default path auto-dismisses after the configured duration.
+        let realTimed = ComposerVoiceDictation(errorAutoDismissDuration: .milliseconds(30))
+        realTimed.presentError("系统听写失败，请重试。")
+        #expect(realTimed.errorMessage == "系统听写失败，请重试。")
+        let deadline = ContinuousClock.now + .seconds(2)
+        while realTimed.errorMessage != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(realTimed.errorMessage == nil)
+    }
+
+    @Test("Streaming elapsed formatter formats negative, seconds, minutes, and hours consistently")
+    func streamingElapsedFormatter() {
+        #expect(HCStreamingElapsedFormatter.format(seconds: -5) == "0:00")
+        #expect(HCStreamingElapsedFormatter.format(seconds: 0) == "0:00")
+        #expect(HCStreamingElapsedFormatter.format(seconds: 5) == "0:05")
+        #expect(HCStreamingElapsedFormatter.format(seconds: 59) == "0:59")
+        #expect(HCStreamingElapsedFormatter.format(seconds: 62) == "1:02")
+        #expect(HCStreamingElapsedFormatter.format(seconds: 600) == "10:00")
+        #expect(HCStreamingElapsedFormatter.format(seconds: 3661) == "1:01:01")
+    }
+
+    @Test("Composer and queued follow-up layout policy prevents keyboard clipping, avoids blank voids, and scales width/lines adaptively (Issue #33)")
+    func composerAndQueuedFollowUpLayoutPolicy() {
+        // 1. Keyboard closed with 1-3 unexpanded items uses intrinsic sizing (no greedy 220pt ScrollView blank void).
+        for count in 1 ... 3 {
+            let sizing = HCComposerLayoutPolicy.queuedListSizing(
+                itemCount: count,
+                isKeyboardActive: false,
+                hasExpandedOrEditingItem: false
+            )
+            #expect(sizing.usesScrollView == false)
+            #expect(sizing.fixedHeight == nil)
+            #expect(sizing.showFooterHint == true)
+        }
+
+        // 2. Keyboard closed with >3 items or an expanded/editing row scrolls with explicit bounded height.
+        let closedMany = HCComposerLayoutPolicy.queuedListSizing(
+            itemCount: 5,
+            isKeyboardActive: false,
+            hasExpandedOrEditingItem: false
+        )
+        #expect(closedMany.usesScrollView == true)
+        #expect(closedMany.fixedHeight == 216)
+        #expect(closedMany.showFooterHint == true)
+
+        // 3. Keyboard open with 1 item uses intrinsic sizing so it can NEVER be crushed to ~12pt.
+        let kbSingle = HCComposerLayoutPolicy.queuedListSizing(
+            itemCount: 1,
+            isKeyboardActive: true,
+            hasExpandedOrEditingItem: false
+        )
+        #expect(kbSingle.usesScrollView == false)
+        #expect(kbSingle.fixedHeight == nil)
+        #expect(kbSingle.showFooterHint == false)
+
+        // 4. Keyboard open with 2+ items uses explicit non-zero ScrollView height (never collapses to 0/12pt).
+        let kbTwo = HCComposerLayoutPolicy.queuedListSizing(
+            itemCount: 2,
+            isKeyboardActive: true,
+            hasExpandedOrEditingItem: false
+        )
+        #expect(kbTwo.usesScrollView == true)
+        #expect((kbTwo.fixedHeight ?? 0) >= 72 && (kbTwo.fixedHeight ?? 0) <= 128)
+        #expect(kbTwo.showFooterHint == false)
+
+        // 5. Multi-line composer starts roomy (2...6) when unobstructed and adapts cleanly with keyboard + queue.
+        #expect(HCComposerLayoutPolicy.composerLineLimit(isKeyboardActive: false, hasQueuedItems: false) == (2 ... 6))
+        #expect(HCComposerLayoutPolicy.composerLineLimit(isKeyboardActive: false, hasQueuedItems: true) == (2 ... 5))
+        #expect(HCComposerLayoutPolicy.composerLineLimit(isKeyboardActive: true, hasQueuedItems: false) == (2 ... 6))
+        #expect(HCComposerLayoutPolicy.composerLineLimit(isKeyboardActive: true, hasQueuedItems: true) == (1 ... 4))
+        #expect(HCComposerLayoutPolicy.composerTextMinHeight(isKeyboardActive: false, hasQueuedItems: false) == 44)
+        #expect(HCComposerLayoutPolicy.composerTextMinHeight(isKeyboardActive: true, hasQueuedItems: true) == 34)
+
+        // 6. Adaptive horizontal padding maximizes width on compact/Duo displays while keeping generous margins on regular screens.
+        #expect(HCComposerLayoutPolicy.composerHorizontalPadding(isRegularWidth: false, hasVerticalSideToolbar: false) == 8)
+        #expect(HCComposerLayoutPolicy.composerHorizontalPadding(isRegularWidth: false, hasVerticalSideToolbar: true) == 6)
+        #expect(HCComposerLayoutPolicy.composerHorizontalPadding(isRegularWidth: true, hasVerticalSideToolbar: false) == 20)
+        #expect(HCComposerLayoutPolicy.composerMaxWidth >= 900)
+    }
+
+}
+
+private actor DictationSleepGate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var countWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var totalStarted = 0
+
+    func wait() async {
+        totalStarted += 1
+        let ready = countWaiters.filter { totalStarted >= $0.0 }
+        countWaiters.removeAll { totalStarted >= $0.0 }
+        for (_, cont) in ready {
+            cont.resume()
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func waitForCount(_ target: Int) async {
+        if totalStarted >= target { return }
+        await withCheckedContinuation { continuation in
+            countWaiters.append((target, continuation))
+        }
+    }
+
+    func resumeFirst() {
+        guard !waiters.isEmpty else { return }
+        waiters.removeFirst().resume()
+    }
+
+    func resumeAll() {
+        let pending = waiters
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+        let pendingCount = countWaiters
+        countWaiters.removeAll()
+        for (_, continuation) in pendingCount {
+            continuation.resume()
+        }
+    }
 }
