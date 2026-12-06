@@ -464,11 +464,13 @@ struct AppStoreTests {
             defaults.removePersistentDomain(forName: suite)
         }
 
+        let outbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: outbox) }
         let store = AppStore(
             keychain: InMemoryCredentialStore(),
             userDefaults: defaults,
             urlSession: makeMockSession(),
-            autoRestore: false,
+            outboxDirectory: outbox, autoRestore: false,
             enableWebSocket: false
         )
 
@@ -2278,14 +2280,17 @@ struct AppStoreTests {
             return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"error":"send failed"}"#.utf8))
         }
 
+        let outbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: outbox) }
         let store = AppStore(
             keychain: InMemoryCredentialStore(ServerCredentials(serverURL: "https://claw.example.com", username: "alice", sessionToken: "tok.sig")),
             userDefaults: defaults,
             cloudStore: InMemoryKeyValueCloudStore(),
             urlSession: makeMockSession(),
-            autoRestore: false,
+            outboxDirectory: outbox, autoRestore: false,
             enableWebSocket: false
         )
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "alice")
         store.apiClient = HappyClawAPIClient(
             baseURL: URL(string: "https://claw.example.com")!,
             sessionToken: "tok.sig",
@@ -2367,14 +2372,17 @@ struct AppStoreTests {
             return (HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!, Data(#"{"error":"network dropped"}"#.utf8))
         }
 
+        let outbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: outbox) }
         let store = AppStore(
             keychain: InMemoryCredentialStore(ServerCredentials(serverURL: "https://claw.example.com", username: "alice", sessionToken: "tok.sig")),
             userDefaults: defaults,
             cloudStore: InMemoryKeyValueCloudStore(),
             urlSession: makeMockSession(),
-            autoRestore: false,
+            outboxDirectory: outbox, autoRestore: false,
             enableWebSocket: false
         )
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "alice")
         store.apiClient = HappyClawAPIClient(
             baseURL: URL(string: "https://claw.example.com")!,
             sessionToken: "tok.sig",
@@ -2620,7 +2628,10 @@ extension AppStoreTests {
             return makeJSONResponse(url: req.url!, status: count == 1 ? 500 : 200,
                 body: count == 1 ? #"{"error":"offline"}"# : #"{"success":true,"message_id":"sent","disposition":"sent"}"#)
         }
-        let store = AppStore(keychain: InMemoryCredentialStore(), userDefaults: defaults, cloudStore: InMemoryKeyValueCloudStore(), urlSession: makeMockSession(), autoRestore: false, enableWebSocket: false)
+        let outbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: outbox) }
+        let store = AppStore(keychain: InMemoryCredentialStore(), userDefaults: defaults, cloudStore: InMemoryKeyValueCloudStore(), urlSession: makeMockSession(), outboxDirectory: outbox, autoRestore: false, enableWebSocket: false)
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "alice")
         store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok.sig", session: makeMockSession())
         store.selectedWorkspaceJid = "web:home"; store.selectedSessionId = "s1"
         let key = try #require(store.activeSessionKey)
@@ -2671,7 +2682,10 @@ extension AppStoreTests {
             Thread.sleep(forTimeInterval: 0.12)
             return makeJSONResponse(url: req.url!, status: 500, body: #"{"error":"old identity failed"}"#)
         }
-        let store = AppStore(keychain: InMemoryCredentialStore(), userDefaults: defaults, cloudStore: InMemoryKeyValueCloudStore(), urlSession: makeMockSession(), autoRestore: false, enableWebSocket: false)
+        let outbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: outbox) }
+        let store = AppStore(keychain: InMemoryCredentialStore(), userDefaults: defaults, cloudStore: InMemoryKeyValueCloudStore(), urlSession: makeMockSession(), outboxDirectory: outbox, autoRestore: false, enableWebSocket: false)
+        store.activateIdentity(serverURL: "https://claw.example.com", username: "alice")
         store.apiClient = HappyClawAPIClient(baseURL: URL(string: "https://claw.example.com")!, sessionToken: "tok.sig", session: makeMockSession())
         store.selectedWorkspaceJid = "web:home"; store.selectedSessionId = "s1"
         store.composerText = "question"
